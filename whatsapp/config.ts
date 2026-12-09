@@ -40,6 +40,16 @@ export const config = {
   // WhatsApp's largest media type (documents) is 100 MB
   maxUploadBytes: 100 * 1024 * 1024,
 
+  // The LifeCircle WhatsApp inbox (server, Digital Marketing → WhatsApp →
+  // Inbox) runs on the same number. Every message sent here is copied to it,
+  // so staff see the agent's side of each conversation, not only the replies.
+  // The URL is the server's POST /internal/api/whatsapp-inbox/agent-messages;
+  // the secret is the server's INTERNAL_API_SECRET. No URL: nothing is copied.
+  inboxMirrorUrl: process.env.WHATSAPP_INBOX_MIRROR_URL ?? "",
+  inboxMirrorSecret: process.env.WHATSAPP_INBOX_MIRROR_SECRET ?? "",
+  // How the inbox labels these messages. Caregivers know the agent as Madhavi.
+  inboxSenderName: process.env.WHATSAPP_INBOX_SENDER_NAME || "Madhavi (AI)",
+
   // Refuse free-form messages outside the 24h customer service window
   // instead of letting WhatsApp drop them. Set to false during the cut-over
   // from Timelines, when recent conversations are not in this database yet.

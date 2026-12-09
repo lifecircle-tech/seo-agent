@@ -14,6 +14,7 @@ import {
   insertMessage,
   type WaMessage,
 } from "../models/message.model.js";
+import { copyToInbox, toInboxCopy } from "./inbox-mirror.service.js";
 import { buildTemplateMessage } from "./templates.service.js";
 import type {
   ApiChat,
@@ -343,6 +344,9 @@ async function sendMessage(
   } catch (err) {
     logger.error(`[whatsapp] message ${wamid} was sent but could not be stored`, err);
   }
+
+  // The team inbox shows the agent's side of the conversation too
+  copyToInbox(toInboxCopy(chat_id, wamid, message, text ?? describeOutbound(message)));
 
   logger.log(`[whatsapp] sent ${message.type} ${wamid} to ${chat_id}`);
   return { chat_id, message_id, wamid, status: "accepted" };

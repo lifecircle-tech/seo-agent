@@ -28,6 +28,8 @@ The Cloud API has **no endpoint for reading chat history**. This service stores 
    | `WHATSAPP_DATABASE_URL` | MySQL database for this service (default `mysql://root:@localhost:3306/whatsapp`) |
    | `WHATSAPP_FORWARD_WEBHOOK_URLS` | Where to POST received messages, comma-separated |
    | `WHATSAPP_WABA_ID` | WhatsApp → API setup → *WhatsApp Business Account ID*. Needed to list templates and send them by name. |
+   | `WHATSAPP_INBOX_MIRROR_URL`, `WHATSAPP_INBOX_MIRROR_SECRET` | Optional. The server's `POST /internal/api/whatsapp-inbox/agent-messages` and its `INTERNAL_API_SECRET`: every message sent is copied to the team inbox (see *Team inbox copy*) |
+   | `WHATSAPP_INBOX_SENDER_NAME` | Optional. How the inbox labels the copies (default `Madhavi (AI)`) |
    | `WHATSAPP_PORT`, `WHATSAPP_MEDIA_DIR`, `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_ENFORCE_SESSION_WINDOW` | Optional |
 
    The service refuses to start if any of the first four, or `INTERNAL_API_TOKEN`, is missing.
@@ -127,6 +129,14 @@ Events are POSTed with the `x-internal-token` header. Failed deliveries are retr
 `message:received:new` keeps the field names Timelines used (`event_type`, `chat.chat_id`, `chat.phone`, `chat.is_group`). Madhavi's `/digital-manager` handler can therefore receive it unchanged.
 
 WhatsApp retries webhooks until it gets a 200, so the service stores messages by `wamid` and forwards each one only once.
+
+## Team inbox copy
+
+The LifeCircle WhatsApp inbox (server, Digital Marketing → WhatsApp → Inbox) runs on the same number. It receives the caregivers' replies from Meta's webhook, but not what this service sends. With `WHATSAPP_INBOX_MIRROR_URL` set, every message WhatsApp accepts (text, template with its filled text, media) is posted there in the background, with retries, under `WHATSAPP_INBOX_SENDER_NAME`. Staff then see the whole conversation, with the delivered / read / failed ticks the server's webhook applies by wamid.
+
+- **Idempotent.** The server deduplicates by wamid.
+- **Never blocks a send.** A send never waits for the copy or fails because of it.
+- **Different numbers.** If this service and the inbox use different numbers, the server answers `recorded: false, reason: other_number` and the copy is skipped (logged as a warning).
 
 ## Client
 

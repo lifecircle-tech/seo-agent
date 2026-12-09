@@ -146,11 +146,13 @@ function describeAction(
   result: Record<string, unknown> | undefined,
 ) {
   const cg = `cg ${input["cg_id"]}`;
+  const template = (input["template"] as { name?: string } | undefined)?.name;
+  const how = template ? ` (template ${template})` : "";
   switch (name) {
     case "contact_caregiver_for_booking":
-      return `offer sent to ${cg}`;
+      return `offer sent to ${cg}${how}`;
     case "message_booking_caregiver":
-      return `message sent to ${cg}`;
+      return `message sent to ${cg}${how}`;
     case "update_recruitment_status":
       return `${cg} ${input["status"]}`;
     case "place_caregiver_for_booking": {
@@ -271,7 +273,11 @@ export async function runSlackChannelAgent({
     // Tools that returned ok in this run, and what the run changed
     const succeeded = new Set<string>();
     const done: string[] = [];
-    const not_done: string[] = [];
+    // Failed actions by tool and caregiver. A later success for the same
+    // pair (a text refused outside the 24-hour window, then sent as a
+    // template) removes the failure, so the footer lists only what is
+    // still not done.
+    const not_done = new Map<string, string>();
 
     // for (let turn = 0; turn < MAX_TURNS; turn++) {
     while (true) {
@@ -363,11 +369,14 @@ export async function runSlackChannelAgent({
 
           if (ok) succeeded.add(toolCall.name);
           if (ACTION_TOOLS.has(toolCall.name)) {
+            const action_key = `${toolCall.name}:${input["cg_id"] ?? "-"}`;
             if (ok) {
               done.push(describeAction(toolCall.name, input, structuredContent));
+              not_done.delete(action_key);
             } else {
               const reason = String(structuredContent?.["message"] ?? "failed");
-              not_done.push(
+              not_done.set(
+                action_key,
                 `${toolCall.name} (cg ${input["cg_id"] ?? "-"}): ${reason.slice(0, 120)}`,
               );
             }
@@ -421,11 +430,12 @@ export async function runSlackChannelAgent({
       request_completed_at,
     });
 
-    logger.log("[slack agent] actions", { done, not_done });
+    const still_not_done = [...not_done.values()];
+    logger.log("[slack agent] actions", { done, not_done: still_not_done });
 
     return (
       (answer || "Sorry, I couldn't complete that request.") +
-      formatActionsFooter(done, not_done)
+      formatActionsFooter(done, still_not_done)
     );
   } finally {
     await mcpClient.close();
