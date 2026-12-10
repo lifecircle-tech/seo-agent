@@ -1,0 +1,313 @@
+// Support triage: code rules the model cannot override.
+// Pure functions only (no DB, no network) so they are unit-tested in
+// triage.rules.test.ts. Policy agreed 2026-12-10:
+//   - thanks / ok / 👍 → close quietly, no reply
+//   - health & safety, complaints / cancellation, money disputes → always a person
+//   - client groups: short non-sensitive replies only, never money or medical
+//   - generic acknowledgement for hand-offs, at most once per 4h per conversation
+
+export const TRIAGE_CHANNELS = ["wa_business", "app_chat", "wa_group", "madhavi_cg"] as const;
+export type TriageChannel = (typeof TRIAGE_CHANNELS)[number];
+
+export const TRIAGE_TOPICS = [
+  // human-only by policy
+  "health_safety",
+  "complaint",
+  "service_cancel",
+  "money_dispute",
+  // client routine
+  "caregiver_today",
+  "replacement_status",
+  "cg_leave",
+  "invoice_balance",
+  "payment_status",
+  "receipt_request",
+  "booking_status",
+  "cm_contact",
+  "plan_details",
+  "new_enquiry",
+  // caregiver routine
+  "salary_payment",
+  "payment_breakup",
+  "advance_request",
+  "leave_request",
+  "duty_booking",
+  "documents_info",
+  "training_status",
+  // rest
+  "app_support",
+  "other",
+] as const;
+export type TriageTopic = (typeof TRIAGE_TOPICS)[number];
+
+export type Severity = "low" | "medium" | "high" | "critical";
+export type Route = "AUTO_ANSWER" | "HUMAN" | "CLOSE";
+export type SenderType = "client" | "patient" | "caregiver" | "staff" | "unknown" | "ambiguous";
+
+/** Never auto-answered, whatever the topic config or the model says. */
+export const HUMAN_ONLY_TOPICS: ReadonlySet<TriageTopic> = new Set([
+  "health_safety",
+  "complaint",
+  "service_cancel",
+  "money_dispute",
+]);
+
+/** The only topics Madhavi may answer inside a client WhatsApp group. */
+export const GROUP_SAFE_TOPICS: ReadonlySet<TriageTopic> = new Set([
+  "caregiver_today",
+  "replacement_status",
+  "cg_leave",
+  "cm_contact",
+]);
+
+/** Topics that need a known client (data lookups on their booking / money). */
+const CLIENT_TOPICS: ReadonlySet<TriageTopic> = new Set([
+  "caregiver_today",
+  "replacement_status",
+  "cg_leave",
+  "invoice_balance",
+  "payment_status",
+  "receipt_request",
+  "booking_status",
+  "cm_contact",
+  "plan_details",
+]);
+
+/** Topics that need a known caregiver. */
+const CAREGIVER_TOPICS: ReadonlySet<TriageTopic> = new Set([
+  "salary_payment",
+  "payment_breakup",
+  "advance_request",
+  "leave_request",
+  "duty_booking",
+  "documents_info",
+  "training_status",
+]);
+
+export const MIN_AUTO_CONFIDENCE = 0.7;
+export const ACK_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+
+// ─── 1. closing messages ────────────────────────────────────────────────────
+
+// Whole-message match only: "thanks, but when is the salary coming?" is NOT closing.
+const CLOSING_WORDS = [
+  "ok", "okay", "okk", "okkk", "k", "kk", "okie", "oki", "okey", "fine", "alright", "all right",
+  "thanks", "thank", "thank you", "thankyou", "thank u", "thanku", "thx", "thnx", "thnks", "tq", "ty", "tnx",
+  "thanks a lot", "thank you so much", "thanks so much", "many thanks", "thank you very much",
+  "noted", "got it", "sure", "done", "received", "great", "good", "nice", "perfect", "cool", "welcome",
+  "ok thanks", "ok thank you", "okay thanks", "okay thank you", "ok thanku", "ok noted", "ok sir",
+  "ok madam", "ok mam", "ok maam", "ok ji", "thank you sir", "thank you madam", "thank you mam",
+  "thanks sir", "thanks madam", "thanks mam", "ji", "haan", "ha", "han", "hmm", "hm", "accha",
+  "acha", "achha", "theek hai", "thik hai", "theek h", "thik h", "dhanyavad", "dhanyawad",
+  "shukriya", "bahut dhanyavad", "sari", "sare", "alage", "dhanyavadalu", "thanks ji", "ok ji thanks",
+  "ధన్యవాదాలు", "సరే", "ఓకే", "धन्यवाद", "ठीक है", "शुक्रिया", "ओके", "जी",
+];
+const CLOSING_SET = new Set(CLOSING_WORDS);
+// Allowed around a closing word ("noted sir", "thank you so much didi"), never on their own.
+const POLITE_FILLER = new Set([
+  "sir", "madam", "mam", "maam", "ma'am", "ji", "bhai", "bhaiya", "didi", "sister", "anna", "akka", "garu",
+  "you", "u", "so", "very", "much", "a", "lot", "all", "team", "dear", "sar", "sirji",
+]);
+
+// Emoji-only messages that only acknowledge. A 😢 or 😡 is not closing.
+const CLOSING_EMOJI = /^(?:\p{Emoji_Modifier}|‍|️|👍|🙏|👌|✅|😊|🙂|😀|😃|😄|❤️|❤|♥️|💐|🌹|🤝|👏|☺️|☺)+$/u;
+
+function normalise(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\s ]+/g, " ")
+    .replace(/[.!,;:~\-_*]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripEmoji(text: string): string {
+  return text.replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}‍️]/gu, "").trim();
+}
+
+/**
+ * True for messages that only say thanks / ok / 👍 and need no reply.
+ * A reaction is closing. A media message (photo, voice note, document) is not.
+ */
+export function isClosingMessage(text: string | null | undefined, mediaType?: string | null): boolean {
+  if (mediaType === "reaction") return true;
+  if (mediaType && mediaType !== "text") return false;
+  const raw = (text || "").trim();
+  if (!raw) return false;
+  if (raw.length > 60) return false;
+  if (raw.includes("?")) return false;
+  if (CLOSING_EMOJI.test(raw.replace(/\s+/g, ""))) return true;
+  const words = normalise(stripEmoji(raw));
+  if (!words) return false;
+  if (CLOSING_SET.has(words)) return true;
+  // "ok 👍 thanks" / "ok thanks sir 🙏" → try every split at a space
+  const parts = words.split(" ");
+  if (
+    parts.length <= 6 &&
+    parts.some((p) => CLOSING_SET.has(p)) &&
+    parts.every((p) => CLOSING_SET.has(p) || POLITE_FILLER.has(p))
+  )
+    return true;
+  return false;
+}
+
+// ─── 2. routing ─────────────────────────────────────────────────────────────
+
+export interface TopicConfig {
+  topic: string;
+  mode: "auto" | "human" | "off";
+  sla_minutes: number;
+  allowed_in_group: boolean;
+  locked_human: boolean;
+}
+
+export interface Classification {
+  topic: TriageTopic;
+  severity: Severity;
+  route: Route; // what the model suggested
+  confidence: number;
+  language?: string;
+}
+
+export interface RouteInput {
+  channel: TriageChannel;
+  senderType: SenderType;
+  classification: Classification;
+  topicConfig?: TopicConfig | null;
+}
+
+export interface RouteDecision {
+  route: Route;
+  reason: string;
+  /** Send the person a generic acknowledgement (subject to the 4h cooldown). */
+  ack: boolean;
+  /** Emergency: alert CM + urgent Slack channel. */
+  urgent: boolean;
+  /** Topic switched off: nothing is sent, staff only. */
+  silent: boolean;
+}
+
+/**
+ * Final route. The model's suggestion is only followed when every code rule allows it.
+ * Order matters: the safety rules come first.
+ */
+export function decideRoute(input: RouteInput): RouteDecision {
+  const { channel, senderType, classification: c, topicConfig } = input;
+  const human = (reason: string, extra: Partial<RouteDecision> = {}): RouteDecision => ({
+    route: "HUMAN",
+    reason,
+    ack: true,
+    urgent: false,
+    silent: false,
+    ...extra,
+  });
+
+  const urgent = c.topic === "health_safety" || c.severity === "critical";
+  if (urgent) return human("emergency: health/safety or critical severity", { urgent: true });
+
+  if (HUMAN_ONLY_TOPICS.has(c.topic) || topicConfig?.locked_human)
+    return human(`human-only topic: ${c.topic}`);
+
+  if (c.severity === "high") return human("high severity");
+
+  if (topicConfig?.mode === "off")
+    return { route: "HUMAN", reason: `topic ${c.topic} switched off`, ack: false, urgent: false, silent: true };
+
+  // The model may suggest CLOSE for a pure "thank you" the regex missed.
+  if (c.route === "CLOSE" && c.confidence >= MIN_AUTO_CONFIDENCE && c.severity === "low")
+    return { route: "CLOSE", reason: "model: closing message", ack: false, urgent: false, silent: false };
+
+  if (topicConfig?.mode === "human") return human(`topic ${c.topic} set to human`);
+  if (!topicConfig && c.topic !== "new_enquiry") return human(`no config for topic ${c.topic}`);
+
+  if (c.route !== "AUTO_ANSWER") return human("model asked for a person");
+  if (!(c.confidence >= MIN_AUTO_CONFIDENCE)) return human(`low confidence ${c.confidence}`);
+
+  if (senderType === "staff") return human("sender is staff");
+  if (senderType === "ambiguous") return human("number matches more than one person");
+
+  if (channel === "wa_group") {
+    if (!GROUP_SAFE_TOPICS.has(c.topic) || topicConfig?.allowed_in_group === false)
+      return human(`topic ${c.topic} not answered in groups`);
+  }
+
+  if (CLIENT_TOPICS.has(c.topic) && !["client", "patient"].includes(senderType))
+    return human(`client topic but sender is ${senderType}`);
+  if (CAREGIVER_TOPICS.has(c.topic) && senderType !== "caregiver")
+    return human(`caregiver topic but sender is ${senderType}`);
+
+  return { route: "AUTO_ANSWER", reason: "routine", ack: false, urgent: false, silent: false };
+}
+
+// ─── 3. acknowledgement ─────────────────────────────────────────────────────
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+export const OFFICE_START_HOUR = 9;
+export const OFFICE_END_HOUR = 21;
+
+/** Office hours: Mon–Sat 09:00–21:00 IST. */
+export function isAfterHours(now: Date): boolean {
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  const day = ist.getUTCDay(); // 0 = Sunday
+  const hour = ist.getUTCHours();
+  return day === 0 || hour < OFFICE_START_HOUR || hour >= OFFICE_END_HOUR;
+}
+
+export function shouldAck(lastAckAt: Date | null | undefined, now: Date): boolean {
+  if (!lastAckAt) return true;
+  return now.getTime() - lastAckAt.getTime() >= ACK_COOLDOWN_MS;
+}
+
+const ACK_TEXT: Record<string, { day: string; night: string }> = {
+  en: {
+    day: "Thanks for your message. Our team will get back to you shortly.",
+    night: "Thanks for your message. Our team will get back to you after 9 am.",
+  },
+  hi: {
+    day: "आपके संदेश के लिए धन्यवाद। हमारी टीम जल्द ही आपसे संपर्क करेगी।",
+    night: "आपके संदेश के लिए धन्यवाद। हमारी टीम सुबह 9 बजे के बाद आपसे संपर्क करेगी।",
+  },
+  hinglish: {
+    day: "Aapke message ke liye dhanyavaad. Hamari team jald hi aapse sampark karegi.",
+    night: "Aapke message ke liye dhanyavaad. Hamari team subah 9 baje ke baad aapse sampark karegi.",
+  },
+  te: {
+    day: "మీ సందేశానికి ధన్యవాదాలు. మా బృందం త్వరలో మిమ్మల్ని సంప్రదిస్తుంది.",
+    night: "మీ సందేశానికి ధన్యవాదాలు. మా బృందం ఉదయం 9 గంటల తర్వాత మిమ్మల్ని సంప్రదిస్తుంది.",
+  },
+};
+
+const URGENT_ACK_TEXT: Record<string, string> = {
+  // Acknowledge and escalate only: no emergency-number advice (user decision 2026-12-10).
+  en: "We have received your message and informed your Care Manager right away. They will contact you shortly.",
+  hi: "हमें आपका संदेश मिल गया है और आपके केयर मैनेजर को तुरंत सूचित कर दिया गया है। वे जल्द ही आपसे संपर्क करेंगे।",
+  hinglish: "Humein aapka message mil gaya hai aur aapke Care Manager ko turant bata diya gaya hai. Woh jald hi aapse sampark karenge.",
+  te: "మీ సందేశం అందింది, మీ కేర్ మేనేజర్‌కు వెంటనే తెలియజేశాము. వారు త్వరలో మిమ్మల్ని సంప్రదిస్తారు.",
+};
+
+function langKey(language?: string): string {
+  const l = (language || "en").toLowerCase();
+  if (l.startsWith("te")) return "te";
+  if (l.includes("hinglish") || l === "hi-latn") return "hinglish";
+  if (l.startsWith("hi")) return "hi";
+  return "en";
+}
+
+/** Generic acknowledgement. Languages outside the table fall back to English. */
+export function ackText(language: string | undefined, now: Date, urgent = false): string {
+  const key = langKey(language);
+  if (urgent) return URGENT_ACK_TEXT[key];
+  // Emergencies are alerted round the clock; others wait for office hours.
+  return isAfterHours(now) ? ACK_TEXT[key].night : ACK_TEXT[key].day;
+}
+
+/** When the hand-off must be answered by: SLA counted from the next office opening. */
+export function slaDueAt(now: Date, slaMinutes: number, urgent = false): Date {
+  if (urgent || !isAfterHours(now)) return new Date(now.getTime() + slaMinutes * 60_000);
+  // Move to the next office opening (09:00 IST, Mon–Sat), then add the SLA.
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  const open = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), OFFICE_START_HOUR));
+  if (ist.getUTCHours() >= OFFICE_START_HOUR) open.setUTCDate(open.getUTCDate() + 1);
+  if (open.getUTCDay() === 0) open.setUTCDate(open.getUTCDate() + 1);
+  return new Date(open.getTime() - IST_OFFSET_MS + slaMinutes * 60_000);
+}

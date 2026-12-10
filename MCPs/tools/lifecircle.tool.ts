@@ -385,7 +385,7 @@ export function registerCaregiversPayment(server: McpServer) {
     {
       title: "Caregiver Payment History",
       description:
-        "Get caregiver's salary payment history per pay period: expected vs worked days, worked earning, additional earnings and deductions with reasons, net payable, paid date, pay mode and TDS percentage",
+        "Get the caregiver's payment history (payments for work done — caregivers are independent contractors: in replies say 'payment', never 'salary') per pay period: expected vs worked days, worked earning, additional earnings and deductions with reasons, net payable, paid date, pay mode and TDS percentage",
       inputSchema: {
         cg_id: z.number(),
       },

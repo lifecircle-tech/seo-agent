@@ -1,0 +1,114 @@
+// HTTP client for the triage callbacks in the two LifeCircle backends.
+//   server        TRIAGE_SERVER_URL  (e.g. http://127.0.0.1:3000)  /internal/api/wa-triage/*
+//   hp-backend    TRIAGE_HP_URL      (e.g. http://127.0.0.1:4000)  /internal/chat-triage/*
+// Both use the bearer MADHAVI_TRIAGE_TOKEN. Calls never throw: { ok, status, data }.
+import { logger } from "../utils/logger";
+import type { TriageChannel } from "./triage.rules";
+
+const TIMEOUT_MS = 15000;
+
+export interface CallResult<T = any> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+}
+
+async function call<T = any>(base: string | undefined, path: string, method: "GET" | "POST", body?: unknown): Promise<CallResult<T>> {
+  const token = process.env.MADHAVI_TRIAGE_TOKEN;
+  if (!base || !token) return { ok: false, status: 0, data: null };
+  try {
+    const res = await fetch(`${base.replace(/\/$/, "")}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    let data: any = null;
+    try { data = await res.json(); } catch { data = null; }
+    return { ok: res.ok, status: res.status, data };
+  } catch (err: any) {
+    logger.error(`[triage backends] ${method} ${path} failed: ${err?.name || "error"}`);
+    return { ok: false, status: 0, data: null };
+  }
+}
+
+const server = (path: string, method: "GET" | "POST", body?: unknown) => call(process.env.TRIAGE_SERVER_URL, path, method, body);
+const hp = (path: string, method: "GET" | "POST", body?: unknown) => call(process.env.TRIAGE_HP_URL, path, method, body);
+
+export interface IdentityMatch {
+  kind: "client" | "patient" | "caregiver" | "staff";
+  name: string | null;
+  ref: { user_id?: number | null; hp_unique_id?: number | null; patient_id?: number };
+  also: string[];
+}
+
+export async function identifyPhone(phone: string): Promise<IdentityMatch | null | undefined> {
+  const r = await hp("/internal/chat-triage/identify", "POST", { phone });
+  if (!r.ok) return undefined; // lookup failed: unknown, not "no match"
+  return r.data?.match ?? null;
+}
+
+export async function getGroup(chatId: string) {
+  const r = await hp(`/internal/chat-triage/groups/${encodeURIComponent(chatId)}`, "GET");
+  return r.ok ? (r.data?.group ?? null) : undefined;
+}
+
+/** The client's WhatsApp groups linked to a booking (at most 3, newest first). */
+export async function getClientGroups(userId: number): Promise<{ chat_id: string; chat_name: string | null }[]> {
+  const r = await hp(`/internal/chat-triage/groups/by-client/${userId}`, "GET");
+  return r.ok ? (r.data?.groups ?? []) : [];
+}
+
+/** Post a note into a client WhatsApp group (TimelinesAI, through hp-backend). */
+export async function postToGroup(chatId: string, text: string): Promise<boolean> {
+  const r = await hp(`/internal/chat-triage/groups/${encodeURIComponent(chatId)}/reply`, "POST", { text });
+  return r.ok;
+}
+
+/** Recent messages of the conversation, oldest first: [{direction:'in'|'out', text}] */
+export async function getContext(channel: TriageChannel, ref: string): Promise<{ direction: string; text: string }[]> {
+  if (channel === "wa_business") {
+    const r = await server(`/internal/api/wa-triage/conversations/${ref}/context`, "GET");
+    const msgs = r.data?.data?.messages || [];
+    return msgs.map((m: any) => ({ direction: m.direction, text: m.body ?? (m.template_name ? `[template ${m.template_name}]` : `[${m.type}]`) }));
+  }
+  if (channel === "app_chat") {
+    const r = await hp(`/internal/chat-triage/threads/${ref}/context`, "GET");
+    const msgs = r.data?.messages || [];
+    return msgs.map((m: any) => ({ direction: m.direction === "inbound" ? "in" : "out", text: m.body ?? "" }));
+  }
+  return [];
+}
+
+export async function lookupFacts(audience: "client" | "caregiver", topic: string, id: number) {
+  const r = audience === "client"
+    ? await server("/internal/api/wa-triage/lookup", "POST", { topic, user_id: id })
+    : await hp("/internal/chat-triage/lookup", "POST", { topic, hp_unique_id: id });
+  if (!r.ok) return undefined;
+  return audience === "client" ? (r.data?.data?.facts ?? null) : (r.data?.facts ?? null);
+}
+
+/** Send Madhavi's message. `stale` = the person wrote again or staff answered first. */
+// ack=true: an acknowledgement only; the chat stays in the staff "awaiting reply" queues.
+export async function sendReply(channel: TriageChannel, ref: string, sourceMsgId: string, text: string, opts: { markRead: boolean; ack: boolean }) {
+  let r: CallResult;
+  if (channel === "wa_business")
+    r = await server(`/internal/api/wa-triage/conversations/${ref}/reply`, "POST", { text, wamid: sourceMsgId, mark_read: opts.markRead, ack: opts.ack });
+  else if (channel === "app_chat")
+    r = await hp(`/internal/chat-triage/threads/${ref}/reply`, "POST", { text, message_id: Number(sourceMsgId), ack: opts.ack });
+  else if (channel === "wa_group")
+    r = await hp(`/internal/chat-triage/groups/${ref}/reply`, "POST", { text });
+  else return { ok: false, stale: false };
+  return { ok: r.ok, stale: r.status === 409 };
+}
+
+/** Quiet close of "thanks / ok". Groups have nothing to close. */
+export async function closeConversation(channel: TriageChannel, ref: string, sourceMsgId: string) {
+  let r: CallResult;
+  if (channel === "wa_business")
+    r = await server(`/internal/api/wa-triage/conversations/${ref}/close`, "POST", { wamid: sourceMsgId });
+  else if (channel === "app_chat")
+    r = await hp(`/internal/chat-triage/threads/${ref}/close`, "POST", { message_id: Number(sourceMsgId) });
+  else return { ok: true, stale: false };
+  return { ok: r.ok, stale: r.status === 409 };
+}

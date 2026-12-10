@@ -1,0 +1,160 @@
+// Support triage: the two model calls.
+//   classifyMessage → topic / severity / suggested route / language / confidence (structured output)
+//   draftAnswer     → a short reply built ONLY from the facts the backends returned
+// The code rules (triage.rules.ts) decide what actually happens; the model only suggests.
+//
+// Model: TRIAGE_MODEL (default claude-opus-5-5) at low effort. A refusal or any error routes the
+// message to a person — for triage that is the safe fallback.
+import Anthropic from "@anthropic-ai/sdk";
+import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import { z } from "zod";
+import { TRIAGE_TOPICS, type Classification, type SenderType, type TriageChannel } from "./triage.rules";
+
+const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 60_000, maxRetries: 1 });
+const MODEL = () => process.env.TRIAGE_MODEL || "claude-opus-5-5";
+const EFFORT = () => (process.env.TRIAGE_EFFORT as "low" | "medium" | "high") || "low";
+
+export interface Usage { input_tokens: number; output_tokens: number }
+
+const ClassificationSchema = z.object({
+  topic: z.enum(TRIAGE_TOPICS),
+  severity: z.enum(["low", "medium", "high", "critical"]),
+  route: z.enum(["AUTO_ANSWER", "HUMAN", "CLOSE"]),
+  confidence: z.number(),
+  language: z.string(),
+  summary: z.string(),
+});
+
+const CLASSIFY_SYSTEM = `You triage messages sent to LifeCircle, an Indian home-care company. Clients (families) book caregivers (home attendants / nurses) who are managed by Care Managers (CM). Caregivers (independent contractors) also message us about their payments, leave and duty.
+
+Classify the LATEST incoming message, using the earlier messages only as context.
+
+topic:
+- health_safety: patient unwell, fall, injury, medical emergency, abuse, caregiver in danger, police
+- complaint: unhappy with caregiver, CM or service; rude behaviour; caregiver absent without notice
+- service_cancel: wants to stop, pause or not continue the service
+- money_dispute: invoice is wrong, paid but still shown due, refund, discount, rate or price negotiation, deduction disputes
+- caregiver_today: who is coming today / when will the caregiver arrive / is caregiver on the way
+- replacement_status: status of a caregiver replacement already asked for
+- cg_leave: client asking about their caregiver's leave or return
+- invoice_balance: how much do I owe, invoice copy, outstanding amount
+- payment_status: did you receive my payment
+- receipt_request: send me the receipt
+- booking_status: status of a booking or service request
+- cm_contact: who is my Care Manager / their number
+- plan_details: service hours, shift timings, which service is booked
+- new_enquiry: someone asking about our services, availability or how to start (not an existing customer question)
+- salary_payment: caregiver asking whether / when their payment for work done (they often call it "salary") was paid, and how much
+- payment_breakup: caregiver asking HOW their payment was worked out: the breakup, why it is less than expected, what a deduction (hostel, advance, travel, TDS, other) is. If they say a deduction or amount is WRONG or want money back, that is money_dispute instead.
+- advance_request: caregiver asking about an advance already requested (a NEW advance request is still this topic, but route HUMAN)
+- leave_request: caregiver asking about their own leave status (a NEW leave request: route HUMAN)
+- duty_booking: caregiver asking about their duty / placement / next booking
+- documents_info: offer letter, ID card, certificates
+- training_status: CareVidya training / OJT status
+- app_support: app not working, login problems
+- other: anything else
+
+severity: low (routine), medium (needs attention today), high (urgent problem), critical (risk to life or safety).
+
+route (your suggestion; code rules decide):
+- CLOSE: the message only says thanks / ok / noted / an emoji and needs no reply
+- AUTO_ANSWER: a routine question that can be answered by looking up the person's own records
+- HUMAN: needs judgement, an action, a decision, a new request, or anything you are unsure about
+
+confidence: 0 to 1, how sure you are about topic and route.
+language: the language to reply in — "en", "hi" (Devanagari Hindi), "hinglish" (Hindi in Latin script), "te" (Telugu), or another ISO code.
+summary: one line in English for the support team.`;
+
+export async function classifyMessage(args: {
+  channel: TriageChannel;
+  senderType: SenderType;
+  senderName: string | null;
+  context: { direction: string; text: string }[];
+  text: string;
+}): Promise<{ classification: Classification & { summary: string }; usage: Usage } | null> {
+  const transcript = args.context
+    .slice(-10)
+    .map((m) => `${m.direction === "in" ? "THEM" : "US"}: ${String(m.text || "").slice(0, 500)}`)
+    .join("\n");
+  const response = await client.messages.parse({
+    model: MODEL(),
+    max_tokens: 4000,
+    system: CLASSIFY_SYSTEM,
+    output_config: { effort: EFFORT(), format: zodOutputFormat(ClassificationSchema) },
+    messages: [
+      {
+        role: "user",
+        content: `CHANNEL: ${args.channel}
+SENDER: ${args.senderType}${args.senderName ? ` (${args.senderName})` : ""}
+
+EARLIER MESSAGES (oldest first):
+${transcript || "(none)"}
+
+LATEST MESSAGE:
+${args.text.slice(0, 2000)}`,
+      },
+    ],
+  });
+  if (response.stop_reason === "refusal" || !response.parsed_output) return null;
+  const p = response.parsed_output as z.infer<typeof ClassificationSchema>;
+  return {
+    classification: { ...p, confidence: Math.max(0, Math.min(1, Number(p.confidence) || 0)) },
+    usage: { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens },
+  };
+}
+
+const AnswerSchema = z.object({
+  can_answer: z.boolean(),
+  reply: z.string(),
+});
+
+const ANSWER_SYSTEM = `You are Madhavi, LifeCircle's support assistant, replying on WhatsApp or in the LifeCircle app.
+
+Write a short, warm reply (at most 4 short sentences; a payment breakup may use up to 8 short lines) that answers the person's question using ONLY the FACTS given. Rules:
+- Never invent or estimate anything that is not in FACTS: no dates, amounts, names, phone numbers or promises.
+- If FACTS do not answer the question, set can_answer=false (a person will reply instead).
+- Do not give medical advice. Do not discuss prices, discounts or refunds.
+- Dates as "5 Dec". Amounts as "₹15,680".
+- Reply in the requested language and script.
+- For a group chat, keep it to one or two sentences and never mention money.
+- Sign nothing; no greeting longer than "Hi <first name>,".
+- Payment breakup (FACTS from payment_breakup): show it as short lines in this order — shifts worked; earnings (+ additional earnings if any); each deduction with its amount, and its "how" when how_worked_out gives one; TDS with its percent; amount paid to the bank, date and mode. Use the most recent payment unless they name a month. If they ask about a deduction that FACTS do not explain (for example "other" with no how_worked_out line), set can_answer=false. Never say a deduction is right or wrong, and never promise a change.
+- Caregivers are independent contractors, not employees: to a caregiver say "payment" or "payment for your work", never "salary", "wages" or "employee" (even if they wrote "salary"). Advances are "adjusted against your payments", not "recovered from your pay".`;
+
+export async function draftAnswer(args: {
+  channel: TriageChannel;
+  topic: string;
+  language: string;
+  firstName: string | null;
+  question: string;
+  facts: unknown;
+}): Promise<{ reply: string | null; usage: Usage }> {
+  const facts = JSON.stringify(args.facts).slice(0, 12000);
+  const response = await client.messages.parse({
+    model: MODEL(),
+    max_tokens: 4000,
+    system: ANSWER_SYSTEM,
+    output_config: { effort: EFFORT(), format: zodOutputFormat(AnswerSchema) },
+    messages: [
+      {
+        role: "user",
+        content: `CHANNEL: ${args.channel}${args.channel === "wa_group" ? " (client WhatsApp group)" : ""}
+TOPIC: ${args.topic}
+REPLY LANGUAGE: ${args.language}
+PERSON'S FIRST NAME: ${args.firstName || "(unknown)"}
+TODAY (IST): ${new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10)}
+
+QUESTION:
+${args.question.slice(0, 2000)}
+
+FACTS:
+${facts}`,
+      },
+    ],
+  });
+  const usage = { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens };
+  if (response.stop_reason === "refusal" || !response.parsed_output) return { reply: null, usage };
+  const p = response.parsed_output as z.infer<typeof AnswerSchema>;
+  const reply = p.can_answer ? p.reply.trim() : "";
+  return { reply: reply ? reply.slice(0, 1200) : null, usage };
+}

@@ -31,6 +31,9 @@ import {
 } from "./services/lc-follow-up.service";
 import { getActiveEscalationChats } from "./services/lc-slack-conversation.service";
 import type { AgentRunTrigger } from "./models/lc-agent-audit.model";
+import { createHash, timingSafeEqual } from "crypto";
+import { runTriage, groupsEnabled, type TriageInbound } from "./services/triage.service";
+import { getGroup } from "./services/triage.backends";
 
 // Debounce window: if more messages arrive for the same chat within this
 // window, they collapse into a single agent run after the last one.
@@ -249,6 +252,45 @@ export function madhavi_server(app: Express) {
     logger.error("Slack bridge failed to start:", err);
   });
 
+  // ── Support triage (triage.service.ts) ─────────────────────────────────
+  // POST /madhavi/agents/triage/inbound from server (WhatsApp Business webhook) and hp-backend
+  // (in-app chat). Bearer MADHAVI_TRIAGE_TOKEN; answers 202 at once, the run is debounced per chat
+  // (a burst of messages → one run on the latest message, with the earlier ones as context).
+  const latestTriage = new Map<string, TriageInbound>();
+  const queueTriage = (p: TriageInbound) => {
+    const key = `triage:${p.channel}:${p.conversation_ref}`;
+    latestTriage.set(key, p);
+    scheduleAgentRun(key, async () => {
+      const msg = latestTriage.get(key);
+      latestTriage.delete(key);
+      if (msg) await runTriage(msg);
+    });
+  };
+
+  app.post("/madhavi/agents/triage/inbound", (req, res) => {
+    const expected = process.env.MADHAVI_TRIAGE_TOKEN || "";
+    const given = String(req.get("authorization") || "").replace(/^Bearer\s+/i, "");
+    if (!expected) return res.status(503).json({ error: "not_configured" });
+    const a = createHash("sha256").update(given).digest();
+    const b = createHash("sha256").update(expected).digest();
+    if (!given || !timingSafeEqual(a, b)) return res.status(401).json({ error: "unauthorized" });
+
+    const p = req.body || {};
+    if (!["wa_business", "app_chat"].includes(p.channel) || !p.conversation_ref || !p.source_msg_id)
+      return res.status(422).json({ error: "invalid_request" });
+    queueTriage({
+      channel: p.channel,
+      conversation_ref: String(p.conversation_ref),
+      source_msg_id: String(p.source_msg_id),
+      from_phone: p.from_phone ? String(p.from_phone) : null,
+      profile_name: p.profile_name ?? null,
+      text: p.text == null ? null : String(p.text),
+      media_type: p.media_type ?? "text",
+      sender: p.sender ?? null,
+    });
+    return res.status(202).json({ queued: true });
+  });
+
   app.get("/digital-manager", async (req, res) => {
     // Process the request body as needed
     // For example, you can send a response back to the client
@@ -258,6 +300,30 @@ export function madhavi_server(app: Express) {
 
   app.post("/digital-manager", async (req, res) => {
     const body = req.body;
+
+    // Client WhatsApp group (TimelinesAI) → support triage, when TRIAGE_GROUPS=true and the group is
+    // linked to a booking (n_wa_client_group). Our own messages are skipped.
+    // NOTE: the sender/text fields of a TimelinesAI group webhook are read defensively; check them
+    // against one real group event before switching TRIAGE_GROUPS on.
+    if (body?.event_type === "message:received:new" && body.chat?.is_group && groupsEnabled()) {
+      const m = body.message || {};
+      if (!m.from_me) {
+        const group = await getGroup(String(body.chat.chat_id));
+        if (group) {
+          queueTriage({
+            channel: "wa_group",
+            conversation_ref: String(body.chat.chat_id),
+            source_msg_id: String(m.message_uid || m.uid || m.id || `${body.chat.chat_id}:${m.timestamp || Date.now()}`),
+            from_phone: m.sender?.phone || m.sender_phone || m.from_phone || m.phone || null,
+            profile_name: m.sender?.full_name || m.sender?.name || m.sender_name || null,
+            text: m.text ?? null,
+            media_type: m.attachment_url || m.attachments?.length ? "media" : "text",
+            group_client_user_id: group.client_user_id ?? null,
+          });
+        }
+      }
+      return res.sendStatus(200);
+    }
 
     if (
       body.event_type === "message:received:new" &&

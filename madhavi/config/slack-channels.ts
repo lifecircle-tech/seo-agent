@@ -8,7 +8,7 @@
 //   3. add the tool name to SLACK_TOOL_PURPOSE so the orchestrator records
 //      the thread against the user.
 
-export type SlackChannelPurpose = "report" | "suggestion";
+export type SlackChannelPurpose = "report" | "suggestion" | "triage" | "triage_urgent";
 
 export interface SlackChannelConfig {
   purpose: SlackChannelPurpose;
@@ -39,6 +39,22 @@ function channels(): Record<SlackChannelPurpose, SlackChannelConfig> {
       description: "Missing information, suggestions and tool errors",
       channel_id: process.env.MADHAVI_SUGGESTION_CHANNEL_ID || "C0C5688UBR8",
       webhook_url: process.env.MADHAVI_SUGGESTION,
+      relay_to_user: false,
+    },
+    // Support triage hand-offs: chats Madhavi did not answer, with a summary. Staff reply in the
+    // WhatsApp inbox / app chat console, not in these threads, so nothing is relayed.
+    triage: {
+      purpose: "triage",
+      description: "Support triage: chats handed to the team",
+      channel_id: process.env.MADHAVI_TRIAGE_CHANNEL_ID || process.env.MADHAVI_REPORT_CHANNEL_ID || "C0C5688UBR8",
+      webhook_url: process.env.MADHAVI_TRIAGE_WEBHOOK,
+      relay_to_user: false,
+    },
+    triage_urgent: {
+      purpose: "triage_urgent",
+      description: "Support triage: health & safety / critical messages",
+      channel_id: process.env.MADHAVI_TRIAGE_URGENT_CHANNEL_ID || process.env.MADHAVI_REPORT_CHANNEL_ID || "C0C5688UBR8",
+      webhook_url: process.env.MADHAVI_TRIAGE_URGENT_WEBHOOK,
       relay_to_user: false,
     },
     // Template for a channel handled by a specific agent:

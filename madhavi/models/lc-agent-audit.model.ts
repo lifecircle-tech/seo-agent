@@ -25,7 +25,8 @@ export type AgentRunTrigger =
   | "profile_updated"
   | "scheduled_followup"
   | "weekly_follow_up"
-  | "escalation_follow_up";
+  | "escalation_follow_up"
+  | "support_triage";
 
 export interface AgentRun extends RowDataPacket {
   id: number;

@@ -274,7 +274,9 @@ async function runLoop({
       text:
         system_prompt +
         "\n\n NOTES:\n- You don't have access to update any data behalf of users. Always ask user to update data themselves." +
-        "\n- As of now, you can only create support ticket (if allowed).",
+        "\n- As of now, you can only create support ticket (if allowed)." +
+        // Kept in code (user, 10 Dec 2026): caregivers are independent contractors.
+        "\n- Caregivers are independent contractors, not employees. In messages to them say 'payment' or 'payment for your work', never 'salary', 'wages' or 'employee', even if they wrote 'salary'. The payslip is their 'payment statement'. Advances are 'adjusted against your payments'.",
       cache_control: { type: "ephemeral", ttl: "1h" },
     },
   ];

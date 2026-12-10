@@ -1,0 +1,255 @@
+// Support triage pipeline: one inbound message → close quietly, answer from the database, or hand
+// to a person with an acknowledgement. Policy and the hard rules: triage.rules.ts.
+//
+// Switches (env):
+//   TRIAGE_ENABLED=true   process messages at all (default off)
+//   TRIAGE_SEND=off       dry run: decide and record everything, send / close nothing
+//   TRIAGE_GROUPS=true    also triage client WhatsApp groups (default off)
+import { logger } from "../utils/logger";
+import { postToSlackChannel } from "../../MCPs/services/slack.service";
+import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
+import { insertTriageItem, updateTriageItem, lastAckAt, getTopicConfig } from "../models/triage.model";
+import {
+  isClosingMessage, decideRoute, shouldAck, ackText, slaDueAt,
+  type TriageChannel, type SenderType, type Classification, type RouteDecision,
+} from "./triage.rules";
+import {
+  identifyPhone, getContext, lookupFacts, sendReply, closeConversation, getClientGroups, postToGroup, type IdentityMatch,
+} from "./triage.backends";
+import { classifyMessage, draftAnswer, type Usage } from "./triage.ai";
+
+export interface TriageInbound {
+  channel: TriageChannel;
+  conversation_ref: string;
+  source_msg_id: string;
+  from_phone: string | null;
+  profile_name?: string | null;
+  text: string | null;
+  media_type?: string | null;
+  // in-app chat: identity from the verified app login
+  sender?: { type: "client" | "caregiver"; user_id?: number | null; hp_unique_id?: string | number | null } | null;
+  // client group: the client account the group belongs to
+  group_client_user_id?: number | null;
+}
+
+const enabled = () => String(process.env.TRIAGE_ENABLED || "").toLowerCase() === "true";
+export const dryRun = () => ["off", "false", "0", "dry"].includes(String(process.env.TRIAGE_SEND || "").toLowerCase());
+export const groupsEnabled = () => String(process.env.TRIAGE_GROUPS || "").toLowerCase() === "true";
+// Copy 1:1 answers to the client's WhatsApp group (on unless set to false).
+const shareToGroup = () => String(process.env.TRIAGE_SHARE_TO_GROUP || "true").toLowerCase() !== "false";
+
+const CAREGIVER_TOPICS = new Set(["salary_payment", "payment_breakup", "advance_request", "leave_request", "duty_booking", "documents_info", "training_status"]);
+
+interface Who {
+  type: SenderType;
+  name: string | null;
+  clientUserId: number | null;
+  hpUniqueId: number | null;
+}
+
+function fromMatch(m: IdentityMatch | null | undefined): Who {
+  if (!m) return { type: "unknown", name: null, clientUserId: null, hpUniqueId: null };
+  // A number that is both a client and a caregiver/staff member: not safe to answer from records.
+  const mixed = (m.kind === "client" || m.kind === "patient") && (m.also || []).some((a) => a === "Caregiver" || a === "Staff");
+  if (mixed) return { type: "ambiguous", name: m.name, clientUserId: null, hpUniqueId: null };
+  if (m.kind === "caregiver") return { type: "caregiver", name: m.name, clientUserId: null, hpUniqueId: m.ref.hp_unique_id ?? null };
+  if (m.kind === "staff") return { type: "staff", name: m.name, clientUserId: null, hpUniqueId: null };
+  const uid = m.ref.user_id ?? null;
+  return { type: uid ? (m.kind === "patient" ? "patient" : "client") : "unknown", name: m.name, clientUserId: uid, hpUniqueId: null };
+}
+
+async function identify(p: TriageInbound): Promise<Who> {
+  if (p.channel === "app_chat" && p.sender) {
+    if (p.sender.type === "caregiver")
+      return { type: p.sender.hp_unique_id ? "caregiver" : "unknown", name: p.profile_name ?? null, clientUserId: null, hpUniqueId: p.sender.hp_unique_id ? Number(p.sender.hp_unique_id) : null };
+    return { type: "client", name: p.profile_name ?? null, clientUserId: p.sender.user_id ?? null, hpUniqueId: null };
+  }
+  const who = p.from_phone ? fromMatch(await identifyPhone(p.from_phone)) : fromMatch(null);
+  if (p.channel === "wa_group" && who.type !== "staff" && who.type !== "caregiver") {
+    // Anyone else in the client's group (client or family) asks on behalf of that client.
+    return { type: "client", name: who.name ?? p.profile_name ?? null, clientUserId: p.group_client_user_id ?? null, hpUniqueId: null };
+  }
+  return who;
+}
+
+const firstName = (n: string | null) => (n ? n.trim().split(/\s+/)[0] : null);
+
+async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null) {
+  const icon = d.urgent ? ":rotating_light:" : ":speech_balloon:";
+  const where = { wa_business: "WhatsApp", app_chat: "App chat", wa_group: "Client WA group", madhavi_cg: "Madhavi chat" }[p.channel];
+  const text = [
+    `${icon} *${d.urgent ? "URGENT — " : ""}${c.topic.replace(/_/g, " ")}* (${c.severity}) · ${where} #${p.conversation_ref}`,
+    `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerName ? ` · *CM:* ${ownerName}` : ""}`,
+    `*Message:* ${String(p.text || `[${p.media_type || "media"}]`).slice(0, 600)}`,
+    c.summary ? `*Summary:* ${c.summary}` : null,
+    `_Madhavi did not answer: ${d.reason}._${dryRun() ? " (dry run)" : ""}`,
+  ].filter(Boolean).join("\n");
+  const r = await postToSlackChannel(d.urgent ? "triage_urgent" : "triage", text, "posted");
+  if (r.status !== "ok") logger.error(`[triage] slack post failed item for ${p.channel}#${p.conversation_ref}`);
+}
+
+/** Run triage for one message. Never throws. */
+export async function runTriage(p: TriageInbound): Promise<void> {
+  if (!enabled()) return;
+  if (p.channel === "wa_group" && !groupsEnabled()) return;
+
+  let itemId: number | null = null;
+  try {
+    itemId = await insertTriageItem({
+      channel: p.channel, conversation_ref: p.conversation_ref, source_msg_id: p.source_msg_id,
+      from_phone: p.from_phone, message_text: p.text,
+    });
+  } catch (err) {
+    logger.error("[triage] could not record item:", err);
+    return;
+  }
+  if (!itemId) return; // already triaged
+
+  const now = new Date();
+  const usage: Usage = { input_tokens: 0, output_tokens: 0 };
+  const add = (u?: Usage) => { if (u) { usage.input_tokens += u.input_tokens; usage.output_tokens += u.output_tokens; } };
+  const send = async (text: string, ack: boolean) =>
+    dryRun() ? { ok: true, stale: false } : sendReply(p.channel, p.conversation_ref, p.source_msg_id, text, { markRead: !ack, ack });
+
+  try {
+    // 1. thanks / ok / 👍 → close quietly
+    if (isClosingMessage(p.text, p.media_type)) {
+      const r = dryRun() ? { ok: true, stale: false } : await closeConversation(p.channel, p.conversation_ref, p.source_msg_id);
+      await updateTriageItem(itemId, {
+        route: "CLOSE", route_reason: "closing message", status: dryRun() ? "dry_run" : r.stale ? "closed" : r.ok ? "closed" : "failed",
+        resolved_at: r.ok ? now : null, error: r.ok || r.stale ? null : "close failed",
+      });
+      return;
+    }
+
+    // 2. who is it
+    const who = await identify(p);
+    await updateTriageItem(itemId, {
+      sender_type: who.type, sender_ref: who.hpUniqueId ? String(who.hpUniqueId) : who.clientUserId ? String(who.clientUserId) : null,
+    });
+    if (p.channel === "wa_group" && (who.type === "staff" || who.type === "caregiver")) {
+      await updateTriageItem(itemId, { route: "CLOSE", route_reason: `${who.type} message in group`, status: "closed" });
+      return;
+    }
+
+    // 3. classify (a voice note / photo / document goes straight to a person)
+    const textual = !p.media_type || p.media_type === "text";
+    let c: (Classification & { summary?: string }) | null = null;
+    if (textual && p.text) {
+      const context = await getContext(p.channel, p.conversation_ref);
+      const r = await classifyMessage({ channel: p.channel, senderType: who.type, senderName: who.name, context, text: p.text });
+      if (r) { c = r.classification; add(r.usage); }
+    }
+    if (!c) c = { topic: "other", severity: "medium", route: "HUMAN", confidence: 0, language: "en", summary: textual ? "could not classify" : `${p.media_type} message` };
+
+    const config = await getTopicConfig();
+    let d = decideRoute({ channel: p.channel, senderType: who.type, classification: c, topicConfig: config.get(c.topic) ?? null });
+    await updateTriageItem(itemId, {
+      topic: c.topic, severity: c.severity, language: c.language, confidence: c.confidence, route: d.route, route_reason: d.reason,
+    });
+
+    if (d.route === "CLOSE") {
+      const r = dryRun() ? { ok: true, stale: false } : await closeConversation(p.channel, p.conversation_ref, p.source_msg_id);
+      await updateTriageItem(itemId, { status: dryRun() ? "dry_run" : "closed", resolved_at: r.ok ? now : null });
+      return;
+    }
+
+    // 4. routine → answer from the person's own records
+    if (d.route === "AUTO_ANSWER") {
+      const caregiver = CAREGIVER_TOPICS.has(c.topic);
+      const id = caregiver ? who.hpUniqueId : c.topic === "new_enquiry" ? 0 : who.clientUserId;
+      const facts = id === null ? undefined : await lookupFacts(caregiver ? "caregiver" : "client", c.topic, id);
+      let reply: string | null = null;
+      if (facts) {
+        const a = await draftAnswer({ channel: p.channel, topic: c.topic, language: c.language || "en", firstName: firstName(who.name), question: p.text || "", facts });
+        add(a.usage);
+        reply = a.reply;
+      }
+      if (reply) {
+        const r = await send(reply, false);
+        await updateTriageItem(itemId, {
+          reply_text: reply,
+          status: dryRun() ? "dry_run" : r.stale ? "closed" : r.ok ? "answered" : "failed",
+          answered_at: r.ok && !r.stale ? now : null,
+          route_reason: r.stale ? "routine; skipped, newer message or staff replied" : "routine",
+          error: r.ok || r.stale ? null : "send failed",
+        });
+        if (r.ok && !r.stale) await shareAnswerWithTeam(p, who, reply, itemId);
+        if (r.ok || r.stale) return;
+      }
+      // nothing to answer from, or the send failed → a person takes it
+      d = { route: "HUMAN", reason: reply ? "reply could not be sent" : facts === undefined ? "records not reachable" : "records do not answer it", ack: true, urgent: false, silent: false };
+      await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason });
+    }
+
+    // 5. hand-off: acknowledgement + Slack + owner + SLA
+    let ownerName: string | null = null;
+    if (who.clientUserId && !CAREGIVER_TOPICS.has(c.topic)) {
+      const cm = await lookupFacts("client", "cm_contact", who.clientUserId);
+      ownerName = (cm && (cm.name || cm.emp_name || cm.fullName)) || null;
+    }
+    const sla = config.get(c.topic)?.sla_minutes ?? 240;
+    let ackedAt: Date | null = null;
+    if (!d.silent && d.ack && (d.urgent || shouldAck(await lastAckAt(p.channel, p.conversation_ref), now))) {
+      const ack = ackText(c.language, now, d.urgent);
+      const r = await send(ack, true);
+      if (r.ok && !r.stale) ackedAt = now;
+      await updateTriageItem(itemId, { reply_text: ack });
+    }
+    if (!d.silent) await notifyTeam(p, who, c, d, ownerName);
+    await updateTriageItem(itemId, {
+      status: dryRun() ? "dry_run" : "handed_off", owner_name: ownerName,
+      sla_due_at: slaDueAt(now, sla, d.urgent), acked_at: ackedAt,
+    });
+  } catch (err: any) {
+    logger.error("[triage] run failed:", err);
+    await updateTriageItem(itemId, { status: "failed", error: String(err?.message || err).slice(0, 500) }).catch(() => {});
+  } finally {
+    if (usage.input_tokens || usage.output_tokens) await recordUsage(p, itemId, usage).catch(() => {});
+  }
+}
+
+/**
+ * A client asked 1:1 (WhatsApp Business / app) and Madhavi answered: copy the question and the full
+ * reply into the client's WhatsApp group(s) so the CM and team see what was said.
+ * User decision 2026-12-10: the FULL reply, amounts included, although family members read the group.
+ * Answers only (hand-offs go to Slack); not for questions asked in the group itself.
+ * Switch: TRIAGE_SHARE_TO_GROUP=false turns it off. Never throws.
+ */
+async function shareAnswerWithTeam(p: TriageInbound, who: Who, reply: string, itemId: number) {
+  try {
+    if (dryRun() || !shareToGroup() || p.channel === "wa_group" || !who.clientUserId) return;
+    if (who.type !== "client" && who.type !== "patient") return;
+    const groups = await getClientGroups(who.clientUserId);
+    if (!groups.length) return;
+    const where = p.channel === "app_chat" ? "in the app" : "on WhatsApp";
+    const note = [
+      `📋 Madhavi replied to ${who.name || p.profile_name || "the client"} ${where}:`,
+      `Q: ${String(p.text || "").replace(/\s+/g, " ").slice(0, 300)}`,
+      `A: ${reply}`,
+    ].join("\n").slice(0, 1500);
+    let shared = 0;
+    for (const g of groups) if (await postToGroup(g.chat_id, note)) shared++;
+    await updateTriageItem(itemId, { shared_group_count: shared });
+  } catch (err) {
+    logger.error("[triage] sharing answer with the group failed:", err);
+  }
+}
+
+/** Token spend goes into the shared agent-run log, so it shows with Madhavi's other runs. */
+async function recordUsage(p: TriageInbound, itemId: number, usage: Usage) {
+  const runId = await insertAgentRun({
+    hp_unique_id: p.sender?.hp_unique_id ? Number(p.sender.hp_unique_id) : null,
+    caregiver_name: p.profile_name ?? null,
+    caregiver_phone: p.from_phone,
+    chat_id: String(p.conversation_ref).slice(0, 16),
+    agent_key: "support_triage",
+    trigger_source: "support_triage",
+    last_caregiver_message: p.text,
+  });
+  await updateAgentRunCompleted(runId, {
+    status: "completed", chat_id: null, reply_message: null, topic: null, summary: `triage item ${itemId} (${p.channel})`,
+    severity: null, severity_reason: null, escalated: false, error: null, ...usage,
+  });
+  await updateTriageItem(itemId, { agent_run_id: runId });
+}
