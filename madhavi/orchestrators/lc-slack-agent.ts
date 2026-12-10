@@ -13,15 +13,20 @@ import {
 } from "../services/agent.service";
 import { recordTenantAgentTokensUsage } from "../services/tenant-token-usage.service";
 import { linkWhatsappRecipientToSlackThread } from "../services/lc-slack-conversation.service";
-import { resolveChatIdLater } from "../services/timelines.service";
 
 const client = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
-  timeout: 100 * 1000,
+  // The model thinks before answering, so a turn takes longer than on Haiku
+  timeout: 300 * 1000,
   maxRetries: 1,
 });
 
-const SLACK_AGENT_MODEL = "claude-haiku-4-5";
+// Haiku 4.5 asked staff questions the prompt rules out (booking 21195), so the
+// Slack agent runs on Sonnet. Thinking is on by default: effort sets how much,
+// and max_tokens covers the thinking as well as the reply.
+const SLACK_AGENT_MODEL = "claude-sonnet-5";
+const SLACK_AGENT_EFFORT = "high" as const;
+const SLACK_AGENT_MAX_TOKENS = 16000;
 // Upper bound on model turns, so a tool loop can never run forever.
 const MAX_TURNS = 10;
 
@@ -48,10 +53,11 @@ Message caregivers ONLY with these tools. 'send_whatsapp_message' and 'search_st
 - Staff confirm a caregiver: 'place_caregiver_for_booking' (it releases everyone else on the booking), then in the same run 'message_booking_caregiver' to the placed caregiver and to every released caregiver who was interested or awaiting a reply.
 - Lead closed or client not going ahead: 'close_booking_recruitment', then 'message_booking_caregiver' to every caregiver who was interested or awaiting a reply.
 - Status questions: answer from 'get_booking_recruitment'.
+- WhatsApp only delivers 'message' to a caregiver who messaged in the last 24 hours. When a message tool says they have not, call 'list_whatsapp_templates', choose the template that fits (it is sent exactly as written, only its parameters filled in), and call the same tool again with 'template' instead of 'message', filling every parameter from facts you have. Never invent a value. If no template fits, tell staff the caregiver could not be messaged.
 
 ACTING:
 - Your earlier replies in this thread are only text and prove nothing. What was really done is in the recruitment records and in the "Done in this run" lines under earlier replies.
-- Start every run by reading the current records for the booking.
+- Start every run by reading the current records for the booking: your first step is always a tool call, before any reply.
 - When staff ask for something you can do, do it now with tools in this run, then report. Never write that something is done, sent, placed, released, closed, started or in progress unless a tool in this run returned ok for it.
 - If you still need something from staff, ask for it; do not announce work you have not done.
 - If a tool refuses or fails, tell staff plainly, with its reason.
@@ -118,6 +124,8 @@ const UNVERIFIED_ACTION_NUDGE = `Your reply says something was done or is being 
 - If you still need something from staff, ask for it without announcing the work.
 - If you are only reporting records you read in this run, send your reply again without saying you did it.`;
 
+const READ_RECORDS_NUDGE = `Before replying, read the current records for this booking with the tools ('get_booking_details' and 'get_booking_recruitment'), then act on the request.`;
+
 // "Once you confirm the pay, I'll contact caregivers" is a plan, not a claim.
 const CONDITIONAL_SENTENCE = /\b(once|as soon as|after|when|if|until|before)\b/i;
 
@@ -138,11 +146,13 @@ function describeAction(
   result: Record<string, unknown> | undefined,
 ) {
   const cg = `cg ${input["cg_id"]}`;
+  const template = (input["template"] as { name?: string } | undefined)?.name;
+  const how = template ? ` (template ${template})` : "";
   switch (name) {
     case "contact_caregiver_for_booking":
-      return `offer sent to ${cg}`;
+      return `offer sent to ${cg}${how}`;
     case "message_booking_caregiver":
-      return `message sent to ${cg}`;
+      return `message sent to ${cg}${how}`;
     case "update_recruitment_status":
       return `${cg} ${input["status"]}`;
     case "place_caregiver_for_booking": {
@@ -259,23 +269,28 @@ export async function runSlackChannelAgent({
     let answer = "";
     let turn = 0;
     let nudged = false;
+    let read_nudged = false;
     // Tools that returned ok in this run, and what the run changed
     const succeeded = new Set<string>();
     const done: string[] = [];
-    const not_done: string[] = [];
+    // Failed actions by tool and caregiver. A later success for the same
+    // pair (a text refused outside the 24-hour window, then sent as a
+    // template) removes the failure, so the footer lists only what is
+    // still not done.
+    const not_done = new Map<string, string>();
 
     // for (let turn = 0; turn < MAX_TURNS; turn++) {
     while (true) {
       const response = await client.messages.create({
         model: SLACK_AGENT_MODEL,
-        max_tokens: 2000,
+        max_tokens: SLACK_AGENT_MAX_TOKENS,
+        output_config: { effort: SLACK_AGENT_EFFORT },
         tools,
         system,
         messages,
-        // The first step of a recruitment run is always a tool call, so the
-        // reply is grounded in the records rather than in earlier replies.
-        ...(turn === 0 &&
-          has_recruitment_tools && { tool_choice: { type: "any" as const } }),
+        // No forced tool_choice: it cannot be combined with thinking. The
+        // prompt asks for a tool call first, and the check below sends the
+        // model back once if not.
       });
       turn++;
       request_completed_at = new Date().toISOString();
@@ -288,6 +303,21 @@ export async function runSlackChannelAgent({
       const toolCalls = response.content.filter(
         (block) => block.type === "tool_use",
       );
+
+      // A recruitment run must read the records before replying, so the
+      // reply is grounded in them rather than in earlier replies.
+      if (
+        toolCalls.length === 0 &&
+        has_recruitment_tools &&
+        succeeded.size === 0 &&
+        !read_nudged &&
+        response.stop_reason !== "refusal"
+      ) {
+        read_nudged = true;
+        logger.warn("[slack agent] replied without reading the records");
+        messages.push({ role: "user", content: READ_RECORDS_NUDGE });
+        continue;
+      }
 
       if (toolCalls.length === 0) {
         answer = response.content
@@ -339,11 +369,14 @@ export async function runSlackChannelAgent({
 
           if (ok) succeeded.add(toolCall.name);
           if (ACTION_TOOLS.has(toolCall.name)) {
+            const action_key = `${toolCall.name}:${input["cg_id"] ?? "-"}`;
             if (ok) {
               done.push(describeAction(toolCall.name, input, structuredContent));
+              not_done.delete(action_key);
             } else {
               const reason = String(structuredContent?.["message"] ?? "failed");
-              not_done.push(
+              not_done.set(
+                action_key,
                 `${toolCall.name} (cg ${input["cg_id"] ?? "-"}): ${reason.slice(0, 120)}`,
               );
             }
@@ -352,23 +385,18 @@ export async function runSlackChannelAgent({
           if (
             WHATSAPP_SEND_TOOLS.has(toolCall.name) &&
             !result.isError &&
-            structuredContent?.status === "ok"
+            structuredContent?.status === "ok" &&
+            structuredContent.chat_id
           ) {
-            const link = (chat_id: string) =>
-              linkWhatsappRecipientToSlackThread({
-                ...slack_thread,
-                chat_id,
-                phone: String(structuredContent.phone ?? input["phone"] ?? ""),
-                agent_key,
-                message: String(input["message"] ?? ""),
-              });
-
-            // Timelines may not have assigned the chat yet: link it once known
-            if (structuredContent.chat_id) {
-              await link(String(structuredContent.chat_id));
-            } else if (structuredContent.message_id) {
-              resolveChatIdLater(String(structuredContent.message_id), link);
-            }
+            await linkWhatsappRecipientToSlackThread({
+              ...slack_thread,
+              chat_id: String(structuredContent.chat_id),
+              phone: String(structuredContent.phone ?? input["phone"] ?? ""),
+              agent_key,
+              message: input["message"]
+                ? String(input["message"])
+                : `[template: ${(input["template"] as { name?: string } | undefined)?.name ?? "-"}]`,
+            });
           }
           toolResults.push({
             type: "tool_result",
@@ -402,11 +430,12 @@ export async function runSlackChannelAgent({
       request_completed_at,
     });
 
-    logger.log("[slack agent] actions", { done, not_done });
+    const still_not_done = [...not_done.values()];
+    logger.log("[slack agent] actions", { done, not_done: still_not_done });
 
     return (
       (answer || "Sorry, I couldn't complete that request.") +
-      formatActionsFooter(done, not_done)
+      formatActionsFooter(done, still_not_done)
     );
   } finally {
     await mcpClient.close();

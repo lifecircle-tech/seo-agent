@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { timingSafeEqual } from "node:crypto";
 import { isCaregiverPhoneNumber } from "./services/lc-caregivers.service";
 import { isLCMemberPhoneNumber } from "./services/lc-caremanager.service";
 import {
@@ -14,7 +15,10 @@ import {
 
 import cron from "node-cron";
 import { logger } from "./utils/logger.js";
-import { getDigitalCMChatByChatId } from "./models/lc-cm-conversation.model";
+import {
+  findCMChatForWhatsappMessage,
+  migrateCMChatsToWhatsapp,
+} from "./services/lc-cm-conversation.service";
 import { startSlackBridge } from "./slack/slack-bridge";
 import {
   generateDailyReport,
@@ -238,7 +242,22 @@ cron.schedule("*/15 9-17 * * *", () => markOverdueNoResponse(), {
   noOverlap: true,
 });
 
-export function madhavi_server(app: Express) {
+// The WhatsApp service sends INTERNAL_API_TOKEN with each event it forwards.
+function isFromWhatsappService(token: string | undefined) {
+  const expected = process.env.INTERNAL_API_TOKEN;
+  if (!expected || !token) return false;
+  const a = Buffer.from(token);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export async function madhavi_server(app: Express) {
+  // Conversations from Timelines get their WhatsApp chat id (from the
+  // caregiver's phone) before scheduled runs look for it.
+  // migrateCMChatsToWhatsapp().catch((err) => {
+  //   logger.error("WhatsApp chat id migration failed:", err);
+  // });
+
   // lcAgentConversation().catch((err) => {
   //   console.error("startAgentConversation failed:", err);
   // });
@@ -298,8 +317,16 @@ export function madhavi_server(app: Express) {
     return;
   });
 
+  // Received WhatsApp messages, forwarded by the WhatsApp service
+  // (whatsapp/, WHATSAPP_FORWARD_WEBHOOK_URLS).
   app.post("/digital-manager", async (req, res) => {
-    const body = req.body;
+    if (!isFromWhatsappService(req.get("x-internal-token"))) {
+      logger.warn(
+        `[digital-manager] rejected event without a valid token from ${req.ip}`,
+      );
+      res.sendStatus(401);
+      return;
+    }
 
     // Client WhatsApp group (TimelinesAI) → support triage, when TRIAGE_GROUPS=true and the group is
     // linked to a booking (n_wa_client_group). Our own messages are skipped.
@@ -331,11 +358,14 @@ export function madhavi_server(app: Express) {
       !body.chat.is_group &&
       body.chat.phone
     ) {
-      const chat_id = body.chat.chat_id;
-      const is_chat_exists = await getDigitalCMChatByChatId(chat_id);
+      // The WhatsApp chat id (the caregiver's WhatsApp number)
+      const chat_id = String(body.chat.chat_id);
+      const is_chat_exists = await findCMChatForWhatsappMessage(
+        chat_id,
+        String(body.chat.phone),
+      );
 
       if (!!is_chat_exists) {
-        logger.debug("Received request body:", body);
         // const is_LC_member = await isLCMemberPhoneNumber(body.chat.phone);
         const is_LC_caregiver = await isCaregiverPhoneNumber(body.chat.phone);
 
