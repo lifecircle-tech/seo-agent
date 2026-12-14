@@ -80,8 +80,8 @@ INSERT IGNORE INTO life_digital_triage_topic_config
 ('advance_request',    'caregiver', 'auto',  240,  FALSE, FALSE, 'Status only; new requests go to staff'),
 ('leave_request',      'caregiver', 'auto',  240,  FALSE, FALSE, 'Status only; new requests go to staff'),
 ('duty_booking',       'caregiver', 'auto',  240,  FALSE, FALSE, NULL),
-('documents_info',     'caregiver', 'auto',  480,  FALSE, FALSE, NULL),
-('training_status',    'caregiver', 'auto',  480,  FALSE, FALSE, NULL),
+('documents_info',     'caregiver', 'human', 480,  FALSE, FALSE, 'No hp-backend lookup yet: set to auto once chatTriage.lookup answers it'),
+('training_status',    'caregiver', 'human', 480,  FALSE, FALSE, 'No hp-backend lookup yet: set to auto once chatTriage.lookup answers it'),
 -- everything else goes to staff
 ('app_support',        'any',       'human', 480,  FALSE, FALSE, NULL),
 ('other',              'any',       'human', 480,  FALSE, FALSE, NULL);
