@@ -74,6 +74,15 @@ async function identify(p: TriageInbound): Promise<Who> {
 
 const firstName = (n: string | null) => (n ? n.trim().split(/\s+/)[0] : null);
 
+// Why a model call failed: "401 authentication_error", "529 overloaded_error", "APIConnectionTimeoutError",
+// or the start of a plain error ("Could not resolve authentication method…" = no key). The SDK leaves
+// err.name as "Error", so the class name and API error type carry the meaning. Never the person's text.
+const aiFailure = (err: any): string => {
+  if (err?.status) return `${err.status} ${err?.error?.error?.type || err?.constructor?.name || "error"}`;
+  const kind = err?.constructor?.name;
+  return kind && kind !== "Error" ? kind : String(err?.message || err || "error").slice(0, 80);
+};
+
 async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null) {
   const icon = d.urgent ? ":rotating_light:" : ":speech_balloon:";
   const where = { wa_business: "WhatsApp", app_chat: "App chat", wa_group: "Client WA group", madhavi_cg: "Madhavi chat" }[p.channel];
@@ -135,17 +144,32 @@ export async function runTriage(p: TriageInbound): Promise<void> {
     // 3. classify (a voice note / photo / document goes straight to a person)
     const textual = !p.media_type || p.media_type === "text";
     let c: (Classification & { summary?: string }) | null = null;
+    let aiError: string | null = null;
     if (textual && p.text) {
       const context = await getContext(p.channel, p.conversation_ref);
-      const r = await classifyMessage({ channel: p.channel, senderType: who.type, senderName: who.name, context, text: p.text });
-      if (r) { c = r.classification; add(r.usage); }
+      try {
+        const r = await classifyMessage({ channel: p.channel, senderType: who.type, senderName: who.name, context, text: p.text });
+        if (r) { c = r.classification; add(r.usage); }
+      } catch (err) {
+        // Model unreachable (bad key, outage, timeout): a person takes the message, with the usual
+        // acknowledgement and Slack hand-off, so nothing goes quiet while the AI is down.
+        aiError = aiFailure(err);
+        logger.error(`[triage] classify failed (${aiError}) for ${p.channel}#${p.conversation_ref}`);
+      }
     }
-    if (!c) c = { topic: "other", severity: "medium", route: "HUMAN", confidence: 0, language: "en", summary: textual ? "could not classify" : `${p.media_type} message` };
+    if (!c) c = {
+      topic: "other", severity: "medium", route: "HUMAN", confidence: 0, language: "en",
+      summary: aiError ? "not classified: AI unavailable" : textual ? "could not classify" : `${p.media_type} message`,
+    };
 
     const config = await getTopicConfig();
-    let d = decideRoute({ channel: p.channel, senderType: who.type, classification: c, topicConfig: config.get(c.topic) ?? null });
+    // An AI failure always reaches a person: it skips the topic config, so a topic switched off cannot silence it.
+    let d: RouteDecision = aiError
+      ? { route: "HUMAN", reason: `AI unavailable (${aiError})`, ack: true, urgent: false, silent: false }
+      : decideRoute({ channel: p.channel, senderType: who.type, classification: c, topicConfig: config.get(c.topic) ?? null });
     await updateTriageItem(itemId, {
       topic: c.topic, severity: c.severity, language: c.language, confidence: c.confidence, route: d.route, route_reason: d.reason,
+      ...(aiError ? { error: `classify failed: ${aiError}` } : {}),
     });
 
     if (d.route === "CLOSE") {
@@ -160,10 +184,16 @@ export async function runTriage(p: TriageInbound): Promise<void> {
       const id = caregiver ? who.hpUniqueId : c.topic === "new_enquiry" ? 0 : who.clientUserId;
       const facts = id === null ? undefined : await lookupFacts(caregiver ? "caregiver" : "client", c.topic, id);
       let reply: string | null = null;
+      let draftError: string | null = null;
       if (facts) {
-        const a = await draftAnswer({ channel: p.channel, topic: c.topic, language: c.language || "en", firstName: firstName(who.name), question: p.text || "", facts });
-        add(a.usage);
-        reply = a.reply;
+        try {
+          const a = await draftAnswer({ channel: p.channel, topic: c.topic, language: c.language || "en", firstName: firstName(who.name), question: p.text || "", facts });
+          add(a.usage);
+          reply = a.reply;
+        } catch (err) {
+          draftError = aiFailure(err);
+          logger.error(`[triage] answer failed (${draftError}) for ${p.channel}#${p.conversation_ref}`);
+        }
       }
       if (reply) {
         const r = await send(reply, false);
@@ -178,8 +208,11 @@ export async function runTriage(p: TriageInbound): Promise<void> {
         if (r.ok || r.stale) return;
       }
       // nothing to answer from, or the send failed → a person takes it
-      d = { route: "HUMAN", reason: reply ? "reply could not be sent" : facts === undefined ? "records not reachable" : "records do not answer it", ack: true, urgent: false, silent: false };
-      await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason });
+      const reason = reply ? "reply could not be sent"
+        : draftError ? `AI unavailable while answering (${draftError})`
+        : facts === undefined ? "records not reachable" : "records do not answer it";
+      d = { route: "HUMAN", reason, ack: true, urgent: false, silent: false };
+      await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason, ...(draftError ? { error: `answer failed: ${draftError}` } : {}) });
     }
 
     // 5. hand-off: acknowledgement + Slack + owner + SLA

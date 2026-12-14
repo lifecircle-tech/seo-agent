@@ -17,6 +17,8 @@ test("closing messages are recognised", () => {
   for (const t of [
     "ok", "Ok.", "OK 👍", "Thank you", "thanks!!", "Thank you so much 🙏", "noted", "Noted sir",
     "👍", "🙏🙏", "👍🏽", "theek hai", "Ok thanks", "dhanyavad", "ధన్యవాదాలు", "ठीक है", "okay thank you madam",
+    // "mem" / "medam" are common spellings of ma'am (caregiver app chat, 12 Oct 2026: "thanks 🙏 mem")
+    "thanks 🙏 mem", "ok mem", "thank you medam", "Noted madem",
   ]) assert.equal(isClosingMessage(t), true, t);
   assert.equal(isClosingMessage("", "reaction"), true);
 });
@@ -25,6 +27,8 @@ test("real questions are not closing", () => {
   for (const t of [
     "thanks, when will salary come?", "ok but caregiver not came today", "ok?", "thank you. one more thing",
     "patient fell", "😢", "😡", "Ok I want to cancel the service", "", "   ",
+    // a filler alone, or with a question, is not closing
+    "mem", "mem payment kab aayega", "ok mem when is my duty?",
   ]) assert.equal(isClosingMessage(t), false, t);
   assert.equal(isClosingMessage("ok", "image"), false);
   assert.equal(isClosingMessage(null, "audio"), false);

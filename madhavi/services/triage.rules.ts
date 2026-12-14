@@ -105,7 +105,7 @@ const CLOSING_WORDS = [
 const CLOSING_SET = new Set(CLOSING_WORDS);
 // Allowed around a closing word ("noted sir", "thank you so much didi"), never on their own.
 const POLITE_FILLER = new Set([
-  "sir", "madam", "mam", "maam", "ma'am", "ji", "bhai", "bhaiya", "didi", "sister", "anna", "akka", "garu",
+  "sir", "madam", "mam", "maam", "ma'am", "mem", "medam", "madem", "ji", "bhai", "bhaiya", "didi", "sister", "anna", "akka", "garu",
   "you", "u", "so", "very", "much", "a", "lot", "all", "team", "dear", "sar", "sirji",
 ]);
 
