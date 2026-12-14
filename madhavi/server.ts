@@ -1,5 +1,5 @@
 import type { Express } from "express";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { isCaregiverPhoneNumber } from "./services/lc-caregivers.service";
 import { isLCMemberPhoneNumber } from "./services/lc-caremanager.service";
 import {
@@ -35,7 +35,6 @@ import {
 } from "./services/lc-follow-up.service";
 import { getActiveEscalationChats } from "./services/lc-slack-conversation.service";
 import type { AgentRunTrigger } from "./models/lc-agent-audit.model";
-import { createHash, timingSafeEqual } from "crypto";
 import { runTriage, groupsEnabled, type TriageInbound } from "./services/triage.service";
 import { getGroup } from "./services/triage.backends";
 
@@ -327,6 +326,8 @@ export async function madhavi_server(app: Express) {
       res.sendStatus(401);
       return;
     }
+
+    const body = req.body;
 
     // Client WhatsApp group (TimelinesAI) → support triage, when TRIAGE_GROUPS=true and the group is
     // linked to a booking (n_wa_client_group). Our own messages are skipped.
