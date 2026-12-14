@@ -43,7 +43,7 @@ topic:
 - booking_status: status of a booking or service request
 - cm_contact: who is my Care Manager / their number
 - plan_details: service hours, shift timings, which service is booked
-- new_enquiry: someone asking about our services, availability or how to start (not an existing customer question)
+- new_enquiry: someone asking about our services, availability or how to start (not an existing customer question). A general question (what we offer, what a caregiver does, how it works) is AUTO_ANSWER, answered from our FAQ; wanting a booking, a price or a call back is HUMAN.
 - salary_payment: caregiver asking whether / when their payment for work done (they often call it "salary") was paid, and how much
 - payment_breakup: caregiver asking HOW their payment was worked out: the breakup, why it is less than expected, what a deduction (hostel, advance, travel, TDS, other) is. If they say a deduction or amount is WRONG or want money back, that is money_dispute instead.
 - advance_request: caregiver asking about an advance already requested (a NEW advance request is still this topic, but route HUMAN)
@@ -58,7 +58,7 @@ severity: low (routine), medium (needs attention today), high (urgent problem), 
 
 route (your suggestion; code rules decide):
 - CLOSE: the message only says thanks / ok / noted / an emoji and needs no reply
-- AUTO_ANSWER: a routine question that can be answered by looking up the person's own records
+- AUTO_ANSWER: a routine question that can be answered by looking up the person's own records, or a general new_enquiry question answered from our FAQ
 - HUMAN: needs judgement, an action, a decision, a new request, or anything you are unsure about
 
 confidence: 0 to 1, how sure you are about topic and route.
@@ -114,6 +114,7 @@ Write a short, warm reply (at most 4 short sentences; a payment breakup may use 
 - Never invent or estimate anything that is not in FACTS: no dates, amounts, names, phone numbers or promises.
 - If FACTS do not answer the question, set can_answer=false (a person will reply instead).
 - Do not give medical advice. Do not discuss prices, discounts or refunds.
+- New enquiry (FACTS are our FAQ): answer only what an FAQ entry says; never confirm availability in a city, a start date or a caregiver.
 - Dates as "5 Dec". Amounts as "₹15,680".
 - Reply in the requested language and script.
 - For a group chat, keep it to one or two sentences and never mention money.

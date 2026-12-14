@@ -83,9 +83,11 @@ const aiFailure = (err: any): string => {
   return kind && kind !== "Error" ? kind : String(err?.message || err || "error").slice(0, 80);
 };
 
+const CHANNEL_LABEL: Record<string, string> = { wa_business: "WhatsApp", app_chat: "App chat", wa_group: "Client WA group", madhavi_cg: "Madhavi chat" };
+
 async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null) {
   const icon = d.urgent ? ":rotating_light:" : ":speech_balloon:";
-  const where = { wa_business: "WhatsApp", app_chat: "App chat", wa_group: "Client WA group", madhavi_cg: "Madhavi chat" }[p.channel];
+  const where = CHANNEL_LABEL[p.channel];
   const text = [
     `${icon} *${d.urgent ? "URGENT — " : ""}${c.topic.replace(/_/g, " ")}* (${c.severity}) · ${where} #${p.conversation_ref}`,
     `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerName ? ` · *CM:* ${ownerName}` : ""}`,
@@ -95,6 +97,27 @@ async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summ
   ].filter(Boolean).join("\n");
   const r = await postToSlackChannel(d.urgent ? "triage_urgent" : "triage", text, "posted");
   if (r.status !== "ok") logger.error(`[triage] slack post failed item for ${p.channel}#${p.conversation_ref}`);
+}
+
+/**
+ * A new enquiry Madhavi answered from the FAQ is still a sales lead: show it in the triage channel
+ * with the reply, so the team follows up (hand-offs post on their own). Never throws.
+ */
+async function notifyLead(p: TriageInbound, who: Who, c: Classification & { summary?: string }, reply: string) {
+  try {
+    const text = [
+      `:wave: *New enquiry answered from FAQ* · ${CHANNEL_LABEL[p.channel]} #${p.conversation_ref}`,
+      `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})`,
+      `*Message:* ${String(p.text || "").slice(0, 600)}`,
+      `*Madhavi replied:* ${reply.slice(0, 600)}`,
+      c.summary ? `*Summary:* ${c.summary}` : null,
+      `_New lead: please follow up._${dryRun() ? " (dry run)" : ""}`,
+    ].filter(Boolean).join("\n");
+    const r = await postToSlackChannel("triage", text, "posted");
+    if (r.status !== "ok") logger.error(`[triage] slack lead post failed for ${p.channel}#${p.conversation_ref}`);
+  } catch (err) {
+    logger.error("[triage] slack lead post failed:", err);
+  }
 }
 
 /** Run triage for one message. Never throws. */
@@ -205,6 +228,7 @@ export async function runTriage(p: TriageInbound): Promise<void> {
           error: r.ok || r.stale ? null : "send failed",
         });
         if (r.ok && !r.stale) await shareAnswerWithTeam(p, who, reply, itemId);
+        if (r.ok && !r.stale && c.topic === "new_enquiry") await notifyLead(p, who, c, reply);
         if (r.ok || r.stale) return;
       }
       // nothing to answer from, or the send failed → a person takes it
