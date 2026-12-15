@@ -36,6 +36,7 @@ import {
 import { getActiveEscalationChats } from "./services/lc-slack-conversation.service";
 import type { AgentRunTrigger } from "./models/lc-agent-audit.model";
 import { runTriage, groupsEnabled, type TriageInbound } from "./services/triage.service";
+import { runSlaReminders } from "./services/triage.reminders";
 import { getGroup } from "./services/triage.backends";
 
 // Debounce window: if more messages arrive for the same chat within this
@@ -240,6 +241,16 @@ cron.schedule("*/15 9-17 * * *", () => markOverdueNoResponse(), {
   name: "Recruitment No Response",
   noOverlap: true,
 });
+
+// Hourly at :05 IST: support-triage hand-offs past their deadline with no staff reply are listed in their Slack
+// channel (only emergencies outside office hours). Needs TRIAGE_ENABLED=true; CRON_ENABLED=false turns it off.
+if (process.env.CRON_ENABLED !== "false") {
+  cron.schedule("5 * * * *", () => runSlaReminders().then(() => undefined), {
+    timezone: "Asia/Kolkata",
+    name: "Support triage deadline chaser",
+    noOverlap: true,
+  });
+}
 
 // The WhatsApp service sends INTERNAL_API_TOKEN with each event it forwards.
 function isFromWhatsappService(token: string | undefined) {

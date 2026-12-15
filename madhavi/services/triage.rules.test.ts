@@ -8,6 +8,13 @@ import {
   shouldAck,
   ackText,
   slaDueAt,
+  sendIsOn,
+  handoffPurpose,
+  staffReplied,
+  buildReminders,
+  CHAT_SUPPORT_OWNER,
+  type ChatState,
+  type OverdueItem,
   type Classification,
   type TopicConfig,
   type TriageTopic,
@@ -148,4 +155,73 @@ test("SLA starts at next office opening", () => {
   assert.equal(slaDueAt(utc("2026-12-12T16:30:00"), 60).toISOString(), "2026-12-14T04:30:00.000Z");
   // urgent ignores office hours
   assert.equal(slaDueAt(utc("2026-12-12T16:30:00"), 30, true).toISOString(), "2026-12-12T17:00:00.000Z");
+});
+
+test("only an explicit TRIAGE_SEND=on sends; unset, off or a typo is a dry run", () => {
+  for (const v of ["on", "ON", " true ", "1", "live"]) assert.equal(sendIsOn(v), true, v);
+  for (const v of [undefined, "", "off", "false", "0", "dry", "onn", "yes"]) assert.equal(sendIsOn(v), false, String(v));
+});
+
+test("hand-off channel: emergencies urgent, new enquiries to leads, the rest to triage", () => {
+  assert.equal(handoffPurpose("health_safety", true), "triage_urgent");
+  assert.equal(handoffPurpose("new_enquiry", true), "triage_urgent");
+  assert.equal(handoffPurpose("new_enquiry", false), "leads");
+  assert.equal(handoffPurpose("complaint", false), "triage");
+  assert.equal(handoffPurpose(null, false), "triage");
+});
+
+const chat = (open: boolean, messages: ChatState["messages"]): ChatState => ({ open, messages });
+
+test("app chat: only a staff message after the handed-off one counts as a reply", () => {
+  const item = { channel: "app_chat", source_msg_id: "500", message_text: "where is my payment" };
+  assert.equal(staffReplied(item, chat(true, [
+    { id: 500, direction: "in", sender: "Asha", text: "where is my payment" },
+    { id: 501, direction: "out", sender: "Madhavi", text: "We have received your message" },
+  ])), false, "Madhavi's acknowledgement is not a reply");
+  assert.equal(staffReplied(item, chat(true, [
+    { id: 499, direction: "out", sender: "Priya", text: "earlier reply" },
+    { id: 500, direction: "in", sender: "Asha", text: "where is my payment" },
+  ])), false, "a staff message before it does not count");
+  assert.equal(staffReplied(item, chat(true, [
+    { id: 500, direction: "in", sender: "Asha", text: "where is my payment" },
+    { id: 502, direction: "out", sender: "Priya", text: "Paid on 7 Nov" },
+  ])), true);
+  assert.equal(staffReplied(item, chat(false, [])), true, "a closed thread is dealt with");
+});
+
+test("WhatsApp: found by text; Madhavi (ack) and Automated sends are not a staff reply", () => {
+  const item = { channel: "wa_business", source_msg_id: "wamid.X", message_text: "caregiver is rude" };
+  const base: ChatState["messages"] = [
+    { id: 10, direction: "out", sender: "Ravi", text: "older staff message" },
+    { id: 11, direction: "in", sender: null, text: "caregiver is rude" },
+    { id: 12, direction: "out", sender: "Madhavi (ack)", text: "Our team will get back to you" },
+    { id: 13, direction: "out", sender: "Automated", text: "[template payment_reminder]" },
+  ];
+  assert.equal(staffReplied(item, chat(true, base)), false);
+  assert.equal(staffReplied(item, chat(true, [...base, { id: 14, direction: "out", sender: "Ravi", text: "Sorry, calling you" }])), true);
+  assert.equal(staffReplied(item, chat(false, base)), true, "resolved conversation");
+  // handed-off message scrolled out of the window: any staff reply in the window counts
+  assert.equal(staffReplied(item, chat(true, [{ id: 40, direction: "out", sender: "Ravi", text: "done" }])), true);
+  assert.equal(staffReplied(item, chat(true, [{ id: 40, direction: "out", sender: null, text: "campaign" }])), false);
+});
+
+test("hourly reminder: one message per channel, office hours except emergencies, dry-run note", () => {
+  const due = new Date("2026-12-15T04:00:00Z"); // 09:30 IST Tue
+  const items: OverdueItem[] = [
+    { channel: "wa_business", conversation_ref: "31", topic: "complaint", sender_type: "client", owner_name: "Moola Shankar", route_reason: "human-only topic: complaint", message_text: "caregiver is rude", sla_due_at: due },
+    { channel: "app_chat", conversation_ref: "91", topic: "payment_breakup", sender_type: "caregiver", owner_name: CHAT_SUPPORT_OWNER, route_reason: "records not reachable", message_text: "why less", sla_due_at: due },
+    { channel: "wa_business", conversation_ref: "70", topic: "new_enquiry", sender_type: "unknown", owner_name: null, route_reason: "model asked for a person", message_text: "price?", sla_due_at: due },
+    { channel: "wa_business", conversation_ref: "12", topic: "health_safety", sender_type: "client", owner_name: null, route_reason: "emergency: health/safety or critical severity", message_text: "fell down", sla_due_at: due },
+  ];
+  const day = buildReminders(items, new Date("2026-12-15T07:00:00Z"), true); // 12:30 IST
+  assert.deepEqual([...day.keys()].sort(), ["leads", "triage", "triage_urgent"]);
+  const triage = day.get("triage")!;
+  assert.match(triage, /2 hand-offs past the deadline/);
+  assert.match(triage, /CM: Moola Shankar/);
+  assert.match(triage, /Owner: Chat Support/);
+  assert.match(triage, /3 h overdue/);
+  assert.match(triage, /dry run/);
+  const night = buildReminders(items, new Date("2026-12-15T17:00:00Z"), false); // 22:30 IST
+  assert.deepEqual([...night.keys()], ["triage_urgent"]);
+  assert.doesNotMatch(night.get("triage_urgent")!, /dry run/);
 });

@@ -8,7 +8,7 @@
 //   3. add the tool name to SLACK_TOOL_PURPOSE so the orchestrator records
 //      the thread against the user.
 
-export type SlackChannelPurpose = "report" | "suggestion" | "triage" | "triage_urgent";
+export type SlackChannelPurpose = "report" | "suggestion" | "triage" | "triage_urgent" | "leads";
 
 export interface SlackChannelConfig {
   purpose: SlackChannelPurpose;
@@ -55,6 +55,15 @@ function channels(): Record<SlackChannelPurpose, SlackChannelConfig> {
       description: "Support triage: health & safety / critical messages",
       channel_id: process.env.MADHAVI_TRIAGE_URGENT_CHANNEL_ID || process.env.MADHAVI_REPORT_CHANNEL_ID || "C0C5688UBR8",
       webhook_url: process.env.MADHAVI_TRIAGE_URGENT_WEBHOOK,
+      relay_to_user: false,
+    },
+    // New enquiries (sales leads), answered from the FAQ or handed off: #leads-others, the channel hp-backend
+    // already posts non-qualified leads to (its LEADS_OTHERS webhook). With the bot token the bot must be a member.
+    leads: {
+      purpose: "leads",
+      description: "Support triage: new enquiries (sales leads)",
+      channel_id: process.env.MADHAVI_LEADS_CHANNEL_ID || "C06BYRGS99S",
+      webhook_url: process.env.MADHAVI_LEADS_WEBHOOK || process.env.LEADS_OTHERS,
       relay_to_user: false,
     },
     // Template for a channel handled by a specific agent:

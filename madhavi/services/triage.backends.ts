@@ -3,7 +3,7 @@
 //   hp-backend    TRIAGE_HP_URL      (e.g. http://127.0.0.1:4000)  /internal/chat-triage/*
 // Both use the bearer MADHAVI_TRIAGE_TOKEN. Calls never throw: { ok, status, data }.
 import { logger } from "../utils/logger";
-import type { TriageChannel } from "./triage.rules";
+import type { TriageChannel, ChatState } from "./triage.rules";
 
 const TIMEOUT_MS = 15000;
 
@@ -63,6 +63,37 @@ export async function getClientGroups(userId: number): Promise<{ chat_id: string
 export async function postToGroup(chatId: string, text: string): Promise<boolean> {
   const r = await hp(`/internal/chat-triage/groups/${encodeURIComponent(chatId)}/reply`, "POST", { text });
   return r.ok;
+}
+
+/**
+ * For the deadline chaser: is the chat still open, and its recent messages with who sent them.
+ * undefined when the backend could not be reached (try again next hour).
+ */
+export async function getChatState(channel: TriageChannel, ref: string): Promise<ChatState | undefined> {
+  if (channel === "wa_business") {
+    const r = await server(`/internal/api/wa-triage/conversations/${ref}/context`, "GET");
+    if (r.status === 404) return { open: false, messages: [] };
+    if (!r.ok) return undefined;
+    const conv = r.data?.data?.conversation || {};
+    return {
+      open: !conv.resolved_at && String(conv.status ?? "open") === "open",
+      messages: (r.data?.data?.messages || []).map((m: any) => ({
+        id: Number(m.id), direction: m.direction === "in" ? "in" : "out", sender: m.sent_by_name ?? null, text: m.body ?? "",
+      })),
+    };
+  }
+  if (channel === "app_chat") {
+    const r = await hp(`/internal/chat-triage/threads/${ref}/context`, "GET");
+    if (r.status === 404) return { open: false, messages: [] };
+    if (!r.ok) return undefined;
+    return {
+      open: String(r.data?.thread?.status ?? "open") === "open",
+      messages: (r.data?.messages || []).map((m: any) => ({
+        id: Number(m.id), direction: m.direction === "inbound" ? "in" : "out", sender: m.sender_name ?? null, text: m.body ?? "",
+      })),
+    };
+  }
+  return undefined;
 }
 
 /** Recent messages of the conversation, oldest first: [{direction:'in'|'out', text}] */

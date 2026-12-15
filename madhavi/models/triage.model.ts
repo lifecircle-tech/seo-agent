@@ -67,3 +67,33 @@ export async function getTopicConfig(): Promise<Map<string, TopicConfig>> {
   configCache = { at: Date.now(), map };
   return map;
 }
+
+export interface OverdueHandoffRow {
+  id: number;
+  channel: string;
+  conversation_ref: string;
+  source_msg_id: string;
+  message_text: string | null;
+  topic: string | null;
+  sender_type: string | null;
+  owner_name: string | null;
+  route_reason: string | null;
+  sla_due_at: Date;
+}
+
+/**
+ * Hand-offs past their deadline that no staff reply has been seen for yet, newest first. Looked at for 48 h after
+ * the deadline, then left alone. sla_due_at is written in UTC (pool timezone Z), hence UTC_TIMESTAMP().
+ */
+export async function listOverdueHandoffs(): Promise<OverdueHandoffRow[]> {
+  const [rows] = await madhavi_pool.query<RowDataPacket[]>(
+    `SELECT id, channel, conversation_ref, source_msg_id, message_text, topic, sender_type, owner_name,
+            route_reason, sla_due_at
+       FROM life_digital_triage_item
+      WHERE route = 'HUMAN' AND status IN ('handed_off', 'dry_run') AND resolved_at IS NULL
+        AND sla_due_at < UTC_TIMESTAMP() AND sla_due_at >= UTC_TIMESTAMP() - INTERVAL 48 HOUR
+      ORDER BY id DESC
+      LIMIT 500`,
+  );
+  return rows as OverdueHandoffRow[];
+}

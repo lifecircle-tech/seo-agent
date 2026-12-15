@@ -311,3 +311,111 @@ export function slaDueAt(now: Date, slaMinutes: number, urgent = false): Date {
   if (open.getUTCDay() === 0) open.setUTCDate(open.getUTCDate() + 1);
   return new Date(open.getTime() - IST_OFFSET_MS + slaMinutes * 60_000);
 }
+
+// ─── 4. switches, hand-off destination ──────────────────────────────────────
+
+/** Madhavi sends only when TRIAGE_SEND is explicitly on: unset, "off" or a typo is a dry run. */
+export function sendIsOn(value: string | undefined): boolean {
+  return ["on", "true", "1", "live"].includes(String(value ?? "").trim().toLowerCase());
+}
+
+export const CHANNEL_LABEL: Record<string, string> = {
+  wa_business: "WhatsApp", app_chat: "App chat", wa_group: "Client WA group", madhavi_cg: "Madhavi chat",
+};
+
+/** Caregiver hand-offs are picked up in Support → Chat Support (user decision 2026-12-15). */
+export const CHAT_SUPPORT_OWNER = "Chat Support";
+
+/** Which Slack channel a hand-off goes to: emergencies → urgent, new enquiries → #leads-others, rest → triage. */
+export function handoffPurpose(topic: string | null, urgent: boolean): "triage" | "triage_urgent" | "leads" {
+  if (urgent) return "triage_urgent";
+  return topic === "new_enquiry" ? "leads" : "triage";
+}
+
+// ─── 5. deadline chaser ─────────────────────────────────────────────────────
+
+export interface ChatMessage {
+  id: number;
+  direction: "in" | "out";
+  sender: string | null;
+  text: string;
+}
+/** A chat as the deadline chaser sees it: still open?, recent messages oldest first. */
+export interface ChatState {
+  open: boolean;
+  messages: ChatMessage[];
+}
+
+// Madhavi's answers / acknowledgements ("Madhavi", "Madhavi (ack)") and automated sends are not a staff reply.
+const NOT_STAFF = /^(madhavi|automated)\b/i;
+const isStaff = (sender: string | null) => !!sender && !NOT_STAFF.test(sender.trim());
+
+/**
+ * Has a person dealt with this hand-off? The chat was closed/resolved, or staff wrote after the handed-off message.
+ * App chat: by message id. WhatsApp: the context carries no wamid, so the handed-off message is found by its text
+ * (the newest match); if it has scrolled out of the window, any staff reply in the window counts.
+ */
+export function staffReplied(
+  item: { channel: string; source_msg_id: string; message_text: string | null },
+  chat: ChatState,
+): boolean {
+  if (!chat.open) return true;
+  if (item.channel === "app_chat") {
+    const id = Number(item.source_msg_id);
+    return chat.messages.some((m) => m.direction === "out" && m.id > id && isStaff(m.sender));
+  }
+  const text = item.message_text ?? "";
+  let from = -1;
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    if (chat.messages[i].direction === "in" && chat.messages[i].text === text) { from = i; break; }
+  }
+  return chat.messages.slice(from + 1).some((m) => m.direction === "out" && isStaff(m.sender));
+}
+
+export interface OverdueItem {
+  channel: string;
+  conversation_ref: string;
+  topic: string | null;
+  sender_type: string | null;
+  owner_name: string | null;
+  route_reason: string | null;
+  message_text: string | null;
+  sla_due_at: Date;
+}
+
+const overdueBy = (due: Date, now: Date) => {
+  const min = Math.max(1, Math.round((now.getTime() - due.getTime()) / 60_000));
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h`;
+};
+const MAX_LINES = 15;
+
+/**
+ * The hourly reminder: one Slack message per destination channel listing the hand-offs past their deadline.
+ * Outside office hours only emergencies are posted (the rest have their deadline moved to the next opening anyway).
+ */
+export type HandoffPurpose = ReturnType<typeof handoffPurpose>;
+
+export function buildReminders(items: OverdueItem[], now: Date, dryRun: boolean): Map<HandoffPurpose, string> {
+  const groups = new Map<HandoffPurpose, OverdueItem[]>();
+  for (const it of items) {
+    const purpose = handoffPurpose(it.topic, /^emergency/.test(it.route_reason || ""));
+    if (purpose !== "triage_urgent" && isAfterHours(now)) continue;
+    groups.set(purpose, [...(groups.get(purpose) || []), it]);
+  }
+  const out = new Map<HandoffPurpose, string>();
+  for (const [purpose, list] of groups) {
+    const n = list.length;
+    const lines = list.slice(0, MAX_LINES).map((it) => {
+      const owner = it.owner_name ? ` · ${it.owner_name === CHAT_SUPPORT_OWNER ? "Owner: Chat Support" : `CM: ${it.owner_name}`}` : "";
+      const msg = String(it.message_text || "[media]").replace(/\s+/g, " ").slice(0, 80);
+      return `• *${(it.topic || "other").replace(/_/g, " ")}* · ${CHANNEL_LABEL[it.channel] || it.channel} #${it.conversation_ref} · ${it.sender_type || "unknown"}${owner} · ${overdueBy(it.sla_due_at, now)} overdue — "${msg}"`;
+    });
+    out.set(purpose, [
+      `:alarm_clock: *${n} hand-off${n === 1 ? "" : "s"} past the deadline, no staff reply yet*`,
+      ...lines,
+      n > MAX_LINES ? `_…and ${n - MAX_LINES} more_` : null,
+      dryRun ? "_(dry run: Madhavi only recorded these; staff answer as usual)_" : null,
+    ].filter(Boolean).join("\n"));
+  }
+  return out;
+}

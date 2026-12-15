@@ -3,14 +3,15 @@
 //
 // Switches (env):
 //   TRIAGE_ENABLED=true   process messages at all (default off)
-//   TRIAGE_SEND=off       dry run: decide and record everything, send / close nothing
+//   TRIAGE_SEND=on        really send / close; anything else (unset, off, a typo) is a dry run:
+//                         decide and record everything, send / close nothing
 //   TRIAGE_GROUPS=true    also triage client WhatsApp groups (default off)
 import { logger } from "../utils/logger";
 import { postToSlackChannel } from "../../MCPs/services/slack.service";
 import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
 import { insertTriageItem, updateTriageItem, lastAckAt, getTopicConfig } from "../models/triage.model";
 import {
-  isClosingMessage, decideRoute, shouldAck, ackText, slaDueAt,
+  isClosingMessage, decideRoute, shouldAck, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
   type TriageChannel, type SenderType, type Classification, type RouteDecision,
 } from "./triage.rules";
 import {
@@ -32,8 +33,10 @@ export interface TriageInbound {
   group_client_user_id?: number | null;
 }
 
-const enabled = () => String(process.env.TRIAGE_ENABLED || "").toLowerCase() === "true";
-export const dryRun = () => ["off", "false", "0", "dry"].includes(String(process.env.TRIAGE_SEND || "").toLowerCase());
+export const triageEnabled = () => String(process.env.TRIAGE_ENABLED || "").toLowerCase() === "true";
+const enabled = triageEnabled;
+// Safe default: a missing or mistyped TRIAGE_SEND must never make Madhavi live.
+export const dryRun = () => !sendIsOn(process.env.TRIAGE_SEND);
 export const groupsEnabled = () => String(process.env.TRIAGE_GROUPS || "").toLowerCase() === "true";
 // Copy 1:1 answers to the client's WhatsApp group (on unless set to false).
 const shareToGroup = () => String(process.env.TRIAGE_SHARE_TO_GROUP || "true").toLowerCase() !== "false";
@@ -83,25 +86,26 @@ const aiFailure = (err: any): string => {
   return kind && kind !== "Error" ? kind : String(err?.message || err || "error").slice(0, 80);
 };
 
-const CHANNEL_LABEL: Record<string, string> = { wa_business: "WhatsApp", app_chat: "App chat", wa_group: "Client WA group", madhavi_cg: "Madhavi chat" };
-
 async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null) {
   const icon = d.urgent ? ":rotating_light:" : ":speech_balloon:";
   const where = CHANNEL_LABEL[p.channel];
   const text = [
     `${icon} *${d.urgent ? "URGENT — " : ""}${c.topic.replace(/_/g, " ")}* (${c.severity}) · ${where} #${p.conversation_ref}`,
-    `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerName ? ` · *CM:* ${ownerName}` : ""}`,
+    `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerLine(ownerName)}`,
     `*Message:* ${String(p.text || `[${p.media_type || "media"}]`).slice(0, 600)}`,
     c.summary ? `*Summary:* ${c.summary}` : null,
     `_Madhavi did not answer: ${d.reason}._${dryRun() ? " (dry run)" : ""}`,
   ].filter(Boolean).join("\n");
-  const r = await postToSlackChannel(d.urgent ? "triage_urgent" : "triage", text, "posted");
+  const r = await postToSlackChannel(handoffPurpose(c.topic, d.urgent), text, "posted");
   if (r.status !== "ok") logger.error(`[triage] slack post failed item for ${p.channel}#${p.conversation_ref}`);
 }
 
+const ownerLine = (ownerName: string | null) =>
+  !ownerName ? "" : ownerName === CHAT_SUPPORT_OWNER ? " · *Owner:* Chat Support (Support → Chat Support)" : ` · *CM:* ${ownerName}`;
+
 /**
- * A new enquiry Madhavi answered from the FAQ is still a sales lead: show it in the triage channel
- * with the reply, so the team follows up (hand-offs post on their own). Never throws.
+ * A new enquiry Madhavi answered from the FAQ is still a sales lead: post it with the reply to #leads-others
+ * (Slack purpose "leads"), so sales follows up as the reply promised. Hand-offs post on their own. Never throws.
  */
 async function notifyLead(p: TriageInbound, who: Who, c: Classification & { summary?: string }, reply: string) {
   try {
@@ -113,7 +117,7 @@ async function notifyLead(p: TriageInbound, who: Who, c: Classification & { summ
       c.summary ? `*Summary:* ${c.summary}` : null,
       `_New lead: please follow up._${dryRun() ? " (dry run)" : ""}`,
     ].filter(Boolean).join("\n");
-    const r = await postToSlackChannel("triage", text, "posted");
+    const r = await postToSlackChannel("leads", text, "posted");
     if (r.status !== "ok") logger.error(`[triage] slack lead post failed for ${p.channel}#${p.conversation_ref}`);
   } catch (err) {
     logger.error("[triage] slack lead post failed:", err);
@@ -241,7 +245,8 @@ export async function runTriage(p: TriageInbound): Promise<void> {
 
     // 5. hand-off: acknowledgement + Slack + owner + SLA
     let ownerName: string | null = null;
-    if (who.clientUserId && !CAREGIVER_TOPICS.has(c.topic)) {
+    if (who.type === "caregiver") ownerName = CHAT_SUPPORT_OWNER;
+    else if (who.clientUserId && !CAREGIVER_TOPICS.has(c.topic)) {
       const cm = await lookupFacts("client", "cm_contact", who.clientUserId);
       ownerName = (cm && (cm.name || cm.emp_name || cm.fullName)) || null;
     }
