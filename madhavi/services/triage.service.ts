@@ -11,11 +11,11 @@ import { postToSlackChannel } from "../../MCPs/services/slack.service";
 import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
 import { insertTriageItem, updateTriageItem, lastAckAt, getTopicConfig } from "../models/triage.model";
 import {
-  isClosingMessage, decideRoute, shouldAck, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
+  isClosingMessage, decideRoute, shouldAck, ackCooldownApplies, safeHandoffReply, shouldDecline, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
   type TriageChannel, type SenderType, type Classification, type RouteDecision,
 } from "./triage.rules";
 import {
-  identifyPhone, getContext, lookupFacts, sendReply, closeConversation, getClientGroups, postToGroup, type IdentityMatch,
+  identifyPhone, getContext, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, type IdentityMatch,
 } from "./triage.backends";
 import { classifyMessage, draftAnswer, type Usage } from "./triage.ai";
 
@@ -100,6 +100,24 @@ async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summ
   if (r.status !== "ok") logger.error(`[triage] slack post failed item for ${p.channel}#${p.conversation_ref}`);
 }
 
+/** A polite refusal Madhavi sent: FYI for the support team, no deadline and nobody chased. Never throws. */
+async function notifyDeclined(p: TriageInbound, who: Who, c: Classification & { summary?: string }, reply: string) {
+  try {
+    const text = [
+      `:no_entry: *Declined, FYI (no reply needed)* · ${c.topic.replace(/_/g, " ")} · ${CHANNEL_LABEL[p.channel]} #${p.conversation_ref}`,
+      `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})`,
+      `*Message:* ${String(p.text || "").slice(0, 600)}`,
+      `*Madhavi replied:* ${reply.slice(0, 600)}`,
+      c.summary ? `*Summary:* ${c.summary}` : null,
+      `_Asked for information they may not see; Madhavi declined politely.${dryRun() ? " (dry run)" : ""}_`,
+    ].filter(Boolean).join("\n");
+    const r = await postToSlackChannel(handoffPurpose(c.topic, false), text, "posted");
+    if (r.status !== "ok") logger.error(`[triage] slack decline post failed for ${p.channel}#${p.conversation_ref}`);
+  } catch (err) {
+    logger.error("[triage] slack decline post failed:", err);
+  }
+}
+
 const ownerLine = (ownerName: string | null) =>
   !ownerName ? "" : ownerName === CHAT_SUPPORT_OWNER ? " · *Owner:* Chat Support (Support → Chat Support)" : ` · *CM:* ${ownerName}`;
 
@@ -124,10 +142,22 @@ async function notifyLead(p: TriageInbound, who: Who, c: Classification & { summ
   }
 }
 
-/** Run triage for one message. Never throws. */
+/**
+ * Run triage for one message. Never throws. In the app chat, "Madhavi is typing…" shows while she works
+ * and is cleared at the end whatever happened (hp-backend also clears it when her reply lands).
+ */
 export async function runTriage(p: TriageInbound): Promise<void> {
   if (!enabled()) return;
   if (p.channel === "wa_group" && !groupsEnabled()) return;
+  const typing = p.channel === "app_chat" && !dryRun();
+  try {
+    await runTriageMessage(p, typing);
+  } finally {
+    if (typing) await setTyping(p.channel, p.conversation_ref, false).catch(() => {});
+  }
+}
+
+async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void> {
 
   let itemId: number | null = null;
   try {
@@ -140,6 +170,7 @@ export async function runTriage(p: TriageInbound): Promise<void> {
     return;
   }
   if (!itemId) return; // already triaged
+  if (typing) await setTyping(p.channel, p.conversation_ref, true).catch(() => {});
 
   const now = new Date();
   const usage: Usage = { input_tokens: 0, output_tokens: 0 };
@@ -199,6 +230,25 @@ export async function runTriage(p: TriageInbound): Promise<void> {
       ...(aiError ? { error: `classify failed: ${aiError}` } : {}),
     });
 
+    // 3b. asks for something they may not see (other people's details, company figures, our systems):
+    //     a polite no in Madhavi's words, and an FYI in the support Slack with no deadline (2026-12-15).
+    const declineText = shouldDecline({ channel: p.channel, senderType: who.type, restricted: c.restricted, confidence: c.confidence, decision: d })
+      ? safeHandoffReply(c.handoff_reply) : null;
+    if (declineText) {
+      const r = await send(declineText, false);
+      await updateTriageItem(itemId, {
+        route: "DECLINE", reply_text: declineText,
+        route_reason: r.stale ? "restricted; skipped, newer message or staff replied" : "restricted: politely declined",
+        status: dryRun() ? "dry_run" : r.stale ? "closed" : r.ok ? "declined" : "failed",
+        answered_at: r.ok && !r.stale ? now : null, error: r.ok || r.stale ? null : "send failed",
+      });
+      if (r.ok && !r.stale) await notifyDeclined(p, who, c, declineText);
+      if (r.ok || r.stale) return;
+      // the refusal could not be sent → a person takes it, with the fixed acknowledgement
+      d = { route: "HUMAN", reason: "refusal could not be sent", ack: true, urgent: false, silent: false };
+      await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason });
+    }
+
     if (d.route === "CLOSE") {
       const r = dryRun() ? { ok: true, stale: false } : await closeConversation(p.channel, p.conversation_ref, p.source_msg_id);
       await updateTriageItem(itemId, { status: dryRun() ? "dry_run" : "closed", resolved_at: r.ok ? now : null });
@@ -252,8 +302,11 @@ export async function runTriage(p: TriageInbound): Promise<void> {
     }
     const sla = config.get(c.topic)?.sla_minutes ?? 240;
     let ackedAt: Date | null = null;
-    if (!d.silent && d.ack && (d.urgent || shouldAck(await lastAckAt(p.channel, p.conversation_ref), now))) {
-      const ack = ackText(c.language, now, d.urgent);
+    if (!d.silent && d.ack && (d.urgent || shouldAck(ackCooldownApplies(c.topic) ? await lastAckAt(p.channel, p.conversation_ref, c.topic) : null, now))) {
+      // Madhavi's own words for this message when they are safe to send; emergencies and anything the
+      // model could not word safely keep the fixed line (ackText), which promises only what code does.
+      const ownWords = !d.urgent && !c.restricted ? safeHandoffReply(c.handoff_reply) : null;
+      const ack = ownWords ?? ackText(c.language, now, d.urgent);
       const r = await send(ack, true);
       if (r.ok && !r.stale) ackedAt = now;
       await updateTriageItem(itemId, { reply_text: ack });

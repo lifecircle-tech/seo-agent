@@ -133,6 +133,15 @@ export async function sendReply(channel: TriageChannel, ref: string, sourceMsgId
   return { ok: r.ok, stale: r.status === 409 };
 }
 
+/**
+ * In-app chat only: "Madhavi is typing…" while she works on a message (hp-backend caps it at 60 s).
+ * WhatsApp has no typing status for business numbers, so other channels do nothing. Never throws.
+ */
+export async function setTyping(channel: TriageChannel, ref: string, on: boolean): Promise<void> {
+  if (channel !== "app_chat") return;
+  await hp(`/internal/chat-triage/threads/${ref}/typing`, "POST", { on });
+}
+
 /** Quiet close of "thanks / ok". Groups have nothing to close. */
 export async function closeConversation(channel: TriageChannel, ref: string, sourceMsgId: string) {
   let r: CallResult;

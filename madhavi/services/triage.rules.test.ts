@@ -6,6 +6,9 @@ import {
   decideRoute,
   isAfterHours,
   shouldAck,
+  ackCooldownApplies,
+  safeHandoffReply,
+  shouldDecline,
   ackText,
   slaDueAt,
   sendIsOn,
@@ -130,6 +133,42 @@ test("ack cooldown 4h", () => {
   assert.equal(shouldAck(null, now), true);
   assert.equal(shouldAck(utc("2026-12-10T07:00:00"), now), false);
   assert.equal(shouldAck(utc("2026-12-10T06:00:00"), now), true);
+});
+
+test("ack cooldown is per named topic; every 'other' hand-off is acknowledged", () => {
+  assert.equal(ackCooldownApplies("service_cancel"), true);
+  assert.equal(ackCooldownApplies("invoice_query"), true);
+  assert.equal(ackCooldownApplies("other"), false);
+  assert.equal(ackCooldownApplies(null), false);
+  assert.equal(ackCooldownApplies(""), false);
+});
+
+test("Madhavi's own hand-off words: sent when they carry no facts, else the fixed line", () => {
+  const ok = "Hi Shilpa, I've passed your request to book another caretaker to our team, and they'll call you soon.";
+  assert.equal(safeHandoffReply(ok), ok);
+  assert.equal(safeHandoffReply("  Hi Shilpa,\n our team will reply after 9 am.  "), "Hi Shilpa, our team will reply after 9 am.");
+  assert.equal(safeHandoffReply("Hi, your refund of ₹2,000 is on its way."), null);
+  assert.equal(safeHandoffReply("Hi, your caregiver will come on 5 Dec."), null);
+  assert.equal(safeHandoffReply("Call us on 98765 43210."), null);
+  assert.equal(safeHandoffReply("Please see https://lifecircle.in for details."), null);
+  assert.equal(safeHandoffReply("Hi, you'll hear back in २ घंटे."), null, "any script's digits");
+  assert.equal(safeHandoffReply(""), null);
+  assert.equal(safeHandoffReply(undefined), null);
+  assert.equal(safeHandoffReply("x".repeat(351)), null);
+});
+
+test("polite refusal only when restricted, sure, 1:1 and not an emergency", () => {
+  const human = { route: "HUMAN" as const, reason: "x", ack: true, urgent: false, silent: false };
+  const base = { channel: "app_chat" as const, senderType: "client" as const, restricted: true, confidence: 0.8, decision: human };
+  assert.equal(shouldDecline(base), true);
+  assert.equal(shouldDecline({ ...base, restricted: false }), false);
+  assert.equal(shouldDecline({ ...base, confidence: 0.6 }), false, "unsure: a person looks");
+  assert.equal(shouldDecline({ ...base, decision: { ...human, urgent: true } }), false);
+  assert.equal(shouldDecline({ ...base, decision: { ...human, silent: true } }), false);
+  assert.equal(shouldDecline({ ...base, decision: { ...human, route: "CLOSE" } }), false);
+  assert.equal(shouldDecline({ ...base, channel: "wa_group" }), false);
+  assert.equal(shouldDecline({ ...base, senderType: "staff" }), false);
+  assert.equal(shouldDecline({ ...base, channel: "wa_business" }), true);
 });
 
 test("ack text by language and hours", () => {

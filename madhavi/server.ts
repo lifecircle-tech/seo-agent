@@ -35,7 +35,7 @@ import {
 } from "./services/lc-follow-up.service";
 import { getActiveEscalationChats } from "./services/lc-slack-conversation.service";
 import type { AgentRunTrigger } from "./models/lc-agent-audit.model";
-import { runTriage, groupsEnabled, type TriageInbound } from "./services/triage.service";
+import { runTriage, groupsEnabled, triageEnabled, dryRun as triageDryRun, type TriageInbound } from "./services/triage.service";
 import { runSlaReminders } from "./services/triage.reminders";
 import { getGroup } from "./services/triage.backends";
 
@@ -317,7 +317,8 @@ export async function madhavi_server(app: Express) {
       media_type: p.media_type ?? "text",
       sender: p.sender ?? null,
     });
-    return res.status(202).json({ queued: true });
+    // live: Madhavi will really answer this chat, so hp-backend may show "Madhavi is typing…" at once.
+    return res.status(202).json({ queued: true, live: triageEnabled() && !triageDryRun() });
   });
 
   app.get("/digital-manager", async (req, res) => {

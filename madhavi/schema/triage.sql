@@ -14,11 +14,11 @@ CREATE TABLE IF NOT EXISTS life_digital_triage_item (
     message_text        TEXT            NULL,
     topic               VARCHAR(50)     NULL,
     severity            VARCHAR(20)     NULL, -- low, medium, high, critical
-    route               VARCHAR(20)     NULL, -- AUTO_ANSWER, HUMAN, CLOSE
+    route               VARCHAR(20)     NULL, -- AUTO_ANSWER, HUMAN, CLOSE, DECLINE
     route_reason        VARCHAR(255)    NULL, -- why the code rules chose this route
     language            VARCHAR(20)     NULL,
     confidence          DECIMAL(4,3)    NULL,
-    status              VARCHAR(20)     NOT NULL DEFAULT 'open', -- open, answered, closed, handed_off, failed, dry_run
+    status              VARCHAR(20)     NOT NULL DEFAULT 'open', -- open, answered, closed, handed_off, declined, failed, dry_run
     reply_text          TEXT            NULL, -- what Madhavi sent (or would have sent in dry run)
     owner_emp_id        BIGINT          NULL, -- life_emp_details.emp_id of the CM / owner
     owner_name          VARCHAR(150)    NULL,

@@ -4,7 +4,7 @@
 //   - thanks / ok / 👍 → close quietly, no reply
 //   - health & safety, complaints / cancellation, money disputes → always a person
 //   - client groups: short non-sensitive replies only, never money or medical
-//   - generic acknowledgement for hand-offs, at most once per 4h per conversation
+//   - generic acknowledgement for hand-offs, at most once per 4h per topic in a conversation ("other": every time)
 
 export const TRIAGE_CHANNELS = ["wa_business", "app_chat", "wa_group", "madhavi_cg"] as const;
 export type TriageChannel = (typeof TRIAGE_CHANNELS)[number];
@@ -167,6 +167,10 @@ export interface Classification {
   route: Route; // what the model suggested
   confidence: number;
   language?: string;
+  /** Asks for information this sender may not see (others' details, company figures, our systems). */
+  restricted?: boolean;
+  /** Madhavi's own words if a person takes over, or the polite refusal when restricted. */
+  handoff_reply?: string;
 }
 
 export interface RouteInput {
@@ -251,6 +255,43 @@ export function isAfterHours(now: Date): boolean {
   const day = ist.getUTCDay(); // 0 = Sunday
   const hour = ist.getUTCHours();
   return day === 0 || hour < OFFICE_START_HOUR || hour >= OFFICE_END_HOUR;
+}
+
+/**
+ * Does the 4h "already acknowledged" rule apply to this topic? Not for "other" (or no topic): it is the
+ * catch-all, so two "other" messages are usually two different questions, and each hand-off gets its
+ * own acknowledgement (user decision 2026-12-15). Named topics keep the rule: a second message on the
+ * same topic within 4h is usually the same issue.
+ */
+export function ackCooldownApplies(topic: string | null | undefined): boolean {
+  return !!topic && topic !== "other";
+}
+
+/**
+ * The classifier's handoff_reply, if it is safe to send instead of the fixed line (user decision
+ * 2026-12-15: a reply written for the message, like a person would). It must carry no facts the model
+ * could have invented: anything with a digit, ₹, a link or an @ falls back to the fixed line. "9 am"
+ * (when the office opens) is the one number allowed.
+ */
+export function safeHandoffReply(text: string | null | undefined): string | null {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  if (t.length < 10 || t.length > 350) return null;
+  const withoutOpening = t.replace(/\b9\s?(?:am|a\.m\.)/gi, "");
+  if (/[\p{Nd}₹$]/u.test(withoutOpening)) return null;
+  if (/https?:|www\.|@/i.test(t)) return null;
+  return t;
+}
+
+/**
+ * Refuse politely instead of handing off: the model says the message asks for information this sender may
+ * not see, and is sure enough. Never for an emergency, a silenced topic, a closing message, staff, or a
+ * group chat (groups keep their own rules). The team still sees it in Slack, as an FYI with no deadline.
+ */
+export function shouldDecline(x: {
+  channel: TriageChannel; senderType: SenderType; restricted?: boolean; confidence: number; decision: RouteDecision;
+}): boolean {
+  return !!x.restricted && x.confidence >= MIN_AUTO_CONFIDENCE && !x.decision.urgent && !x.decision.silent
+    && x.decision.route !== "CLOSE" && x.channel !== "wa_group" && x.senderType !== "staff";
 }
 
 export function shouldAck(lastAckAt: Date | null | undefined, now: Date): boolean {

@@ -37,11 +37,15 @@ export async function updateTriageItem(id: number, patch: Record<string, unknown
   );
 }
 
-/** Messages of this conversation already handed off and still waiting for staff. */
-export async function lastAckAt(channel: string, conversation_ref: string): Promise<Date | null> {
+/**
+ * When Madhavi last acknowledged this topic in this conversation. Per topic (user decision 2026-12-15):
+ * a new question on another topic gets its own "our team will get back to you", so a hand-off never goes
+ * silent; the same topic again within ACK_COOLDOWN_MS is not acknowledged twice.
+ */
+export async function lastAckAt(channel: string, conversation_ref: string, topic: string | null): Promise<Date | null> {
   const [rows] = await madhavi_pool.query<RowDataPacket[]>(
-    `SELECT MAX(acked_at) AS at FROM life_digital_triage_item WHERE channel = ? AND conversation_ref = ?`,
-    [channel, conversation_ref],
+    `SELECT MAX(acked_at) AS at FROM life_digital_triage_item WHERE channel = ? AND conversation_ref = ? AND topic <=> ?`,
+    [channel, conversation_ref, topic],
   );
   return rows[0]?.at ? new Date(rows[0].at) : null;
 }
