@@ -12,6 +12,7 @@ import {
   handoffPurpose,
   staffReplied,
   buildReminders,
+  pickForReminder,
   CHAT_SUPPORT_OWNER,
   type ChatState,
   type OverdueItem,
@@ -224,4 +225,13 @@ test("hourly reminder: one message per channel, office hours except emergencies,
   const night = buildReminders(items, new Date("2026-12-15T17:00:00Z"), false); // 22:30 IST
   assert.deepEqual([...night.keys()], ["triage_urgent"]);
   assert.doesNotMatch(night.get("triage_urgent")!, /dry run/);
+});
+
+test("reminder lists one hand-off per chat: an older emergency beats a newer routine message", () => {
+  const routine = { id: 42, route_reason: "topic cm_contact set to human" };
+  const emergency = { id: 28, route_reason: "emergency: health/safety or critical severity" };
+  const older = { id: 20, route_reason: "model asked for a person" };
+  assert.equal(pickForReminder([routine, emergency, older])?.id, 28);
+  assert.equal(pickForReminder([routine, older])?.id, 42, "no emergency: newest");
+  assert.equal(pickForReminder([]), undefined);
 });

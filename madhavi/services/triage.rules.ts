@@ -395,10 +395,21 @@ const MAX_LINES = 15;
  */
 export type HandoffPurpose = ReturnType<typeof handoffPurpose>;
 
+/** Madhavi routed it as an emergency (health/safety or critical severity): its reminder goes to the urgent channel. */
+export const isEmergency = (routeReason: string | null) => /^emergency/.test(routeReason || "");
+
+/**
+ * One reminder line per chat. Of a chat's unanswered hand-offs (newest first) list its newest emergency, else its
+ * newest hand-off, so an emergency is never hidden behind a later routine message (and still chased after hours).
+ */
+export function pickForReminder<T extends { route_reason: string | null }>(items: T[]): T | undefined {
+  return items.find((it) => isEmergency(it.route_reason)) ?? items[0];
+}
+
 export function buildReminders(items: OverdueItem[], now: Date, dryRun: boolean): Map<HandoffPurpose, string> {
   const groups = new Map<HandoffPurpose, OverdueItem[]>();
   for (const it of items) {
-    const purpose = handoffPurpose(it.topic, /^emergency/.test(it.route_reason || ""));
+    const purpose = handoffPurpose(it.topic, isEmergency(it.route_reason));
     if (purpose !== "triage_urgent" && isAfterHours(now)) continue;
     groups.set(purpose, [...(groups.get(purpose) || []), it]);
   }

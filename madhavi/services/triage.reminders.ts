@@ -6,7 +6,7 @@ import { logger } from "../utils/logger";
 import { postToSlackChannel } from "../../MCPs/services/slack.service";
 import { listOverdueHandoffs, updateTriageItem, type OverdueHandoffRow } from "../models/triage.model";
 import { getChatState } from "./triage.backends";
-import { staffReplied, buildReminders, type TriageChannel } from "./triage.rules";
+import { staffReplied, buildReminders, pickForReminder, type TriageChannel } from "./triage.rules";
 import { triageEnabled, dryRun } from "./triage.service";
 
 export interface ReminderRun {
@@ -23,7 +23,7 @@ export async function runSlaReminders(now = new Date()): Promise<ReminderRun> {
   if (!triageEnabled()) return run;
   try {
     const rows = await listOverdueHandoffs();
-    // One chat look-up per conversation; only its newest overdue hand-off is listed.
+    // One chat look-up per conversation; one line per chat: its newest emergency, else its newest hand-off.
     const byChat = new Map<string, OverdueHandoffRow[]>();
     for (const r of rows) {
       const k = `${r.channel}#${r.conversation_ref}`;
@@ -34,16 +34,15 @@ export async function runSlaReminders(now = new Date()): Promise<ReminderRun> {
       const chat = await getChatState(items[0].channel as TriageChannel, items[0].conversation_ref);
       run.checked += items.length;
       if (!chat) { run.unreachable += items.length; continue; }
-      let listed = false;
+      const unanswered: OverdueHandoffRow[] = [];
       for (const it of items) {
         if (staffReplied(it, chat)) {
           await updateTriageItem(it.id, { resolved_at: now });
           run.resolved++;
-        } else if (!listed) {
-          overdue.push(it);
-          listed = true;
-        }
+        } else unanswered.push(it);
       }
+      const pick = pickForReminder(unanswered);
+      if (pick) overdue.push(pick);
     }
     run.overdue = overdue.length;
     for (const [purpose, text] of buildReminders(overdue, now, dryRun())) {
