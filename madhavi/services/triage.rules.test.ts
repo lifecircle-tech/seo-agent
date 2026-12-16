@@ -17,6 +17,10 @@ import {
   buildReminders,
   pickForReminder,
   CHAT_SUPPORT_OWNER,
+  ticketKind,
+  shouldRaiseTicket,
+  ticketSlackLine,
+  buildCapabilities,
   type ChatState,
   type OverdueItem,
   type Classification,
@@ -273,4 +277,70 @@ test("reminder lists one hand-off per chat: an older emergency beats a newer rou
   assert.equal(pickForReminder([routine, emergency, older])?.id, 28);
   assert.equal(pickForReminder([routine, older])?.id, 42, "no emergency: newest");
   assert.equal(pickForReminder([]), undefined);
+});
+
+// ─── support ticket on a client hand-off (2026-12-15) ───
+test("ticketKind: money → payment; a clear cancel / hold / replacement request → that ticket; else other", () => {
+  assert.equal(ticketKind({ topic: "money_dispute", confidence: 0.3, service_request: "none" }), "payment");
+  assert.equal(ticketKind({ topic: "service_cancel", confidence: 0.9, service_request: "cancel" }), "cancel");
+  assert.equal(ticketKind({ topic: "service_cancel", confidence: 0.9, service_request: "hold" }), "hold");
+  assert.equal(ticketKind({ topic: "complaint", confidence: 0.85, service_request: "replacement" }), "replacement");
+  assert.equal(ticketKind({ topic: "complaint", confidence: 0.95, service_request: "cancel" }), "cancel", "an explicit cancel inside a complaint");
+  // not sure enough, a threat, or no field (older classification) → other, never a booking change
+  assert.equal(ticketKind({ topic: "service_cancel", confidence: 0.79, service_request: "cancel" }), "other");
+  assert.equal(ticketKind({ topic: "complaint", confidence: 0.9, service_request: "none" }), "other");
+  assert.equal(ticketKind({ topic: "service_cancel", confidence: 0.9 }), "other");
+  // no ticket for routine, caregiver, emergency or catch-all topics
+  for (const topic of ["cm_contact", "salary_payment", "health_safety", "other", "app_support", "new_enquiry"] as const)
+    assert.equal(ticketKind({ topic, confidence: 1, service_request: "cancel" }), null, topic);
+});
+
+test("shouldRaiseTicket: known client or patient, 1:1, a hand-off that reaches a person", () => {
+  const handoff = { route: "HUMAN" as const, reason: "human-only topic: service_cancel", ack: true, urgent: false, silent: false };
+  const base = { channel: "wa_business" as const, senderType: "client" as const, clientUserId: 27802, decision: handoff };
+  assert.equal(shouldRaiseTicket(base), true);
+  assert.equal(shouldRaiseTicket({ ...base, channel: "app_chat" }), true);
+  assert.equal(shouldRaiseTicket({ ...base, senderType: "patient" }), true);
+  assert.equal(shouldRaiseTicket({ ...base, channel: "wa_group" }), false, "CM is in the group");
+  assert.equal(shouldRaiseTicket({ ...base, channel: "madhavi_cg" }), false);
+  for (const senderType of ["caregiver", "staff", "unknown", "ambiguous"] as const)
+    assert.equal(shouldRaiseTicket({ ...base, senderType }), false, senderType);
+  assert.equal(shouldRaiseTicket({ ...base, clientUserId: null }), false, "no client id");
+  assert.equal(shouldRaiseTicket({ ...base, decision: { ...handoff, urgent: true } }), false, "emergency");
+  assert.equal(shouldRaiseTicket({ ...base, decision: { ...handoff, silent: true } }), false, "topic off");
+  assert.equal(shouldRaiseTicket({ ...base, decision: { ...handoff, route: "AUTO_ANSWER" } }), false);
+});
+
+test("ticketSlackLine: raised, already open, failed, dry run, with the CM note", () => {
+  assert.equal(ticketSlackLine({ kind: "cancel", dryRun: true }), "*Ticket:* would raise a cancel booking ticket (dry run)");
+  assert.equal(ticketSlackLine({ kind: "payment", dryRun: false, switchedOff: true }),
+    "*Ticket:* would raise a payment ticket (tickets not switched on yet)");
+  assert.equal(
+    ticketSlackLine({ kind: "cancel", dryRun: false, result: { id: 9001, status: "created", type_name: "cancel booking", booking_id: 19385, note: null } }),
+    "*Ticket:* #9001 raised (cancel booking on booking 19385), sent to the CM app");
+  assert.equal(
+    ticketSlackLine({ kind: "payment", dryRun: false, result: { id: 8800, status: "existing", type_name: "payment", booking_id: null, note: null } }),
+    "*Ticket:* #8800 (payment) is already open, no new ticket");
+  assert.match(
+    ticketSlackLine({ kind: "cancel", dryRun: false, result: { id: 1, status: "created", type_name: "other", booking_id: null, note: "2 bookings could be meant" } }),
+    /raised \(other\), sent to the CM app\n_2 bookings could be meant_$/);
+  assert.equal(ticketSlackLine({ kind: "other", dryRun: false, result: null, error: "403 refused" }),
+    "*Ticket:* could not be raised (403 refused): please raise it by hand");
+});
+
+test("buildCapabilities: answers only for auto, unlocked, not human-only; off topics left out", () => {
+  const caps = buildCapabilities([
+    { topic: "invoice_balance", audience: "client", mode: "auto", locked_human: false },
+    { topic: "payment_breakup", audience: "caregiver", mode: "human", locked_human: false },
+    { topic: "complaint", audience: "any", mode: "human", locked_human: true },
+    { topic: "money_dispute", audience: "any", mode: "auto", locked_human: false }, // human-only by code
+    { topic: "cm_contact", audience: "client", mode: "auto", locked_human: 1 },
+    { topic: "training_status", audience: "caregiver", mode: "off", locked_human: false },
+  ], true);
+  assert.equal(caps.live, true);
+  assert.equal(caps.name, "Madhavi");
+  assert.deepEqual(caps.topics.map((t) => [t.topic, t.answers]), [
+    ["invoice_balance", true], ["payment_breakup", false], ["complaint", false], ["money_dispute", false], ["cm_contact", false],
+  ]);
+  assert.equal(buildCapabilities([], false).live, false);
 });

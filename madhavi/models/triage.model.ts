@@ -1,7 +1,7 @@
 // Support triage records (schema: madhavi/schema/triage.sql, Madhavi database).
 import { ResultSetHeader, RowDataPacket } from "mysql2";
 import { madhavi_pool } from "../../db";
-import type { TopicConfig } from "../services/triage.rules";
+import type { TopicConfig, TopicSetting } from "../services/triage.rules";
 
 export interface TriageItemInsert {
   channel: string;
@@ -38,6 +38,19 @@ export async function updateTriageItem(id: number, patch: Record<string, unknown
 }
 
 /**
+ * The support ticket a hand-off raised (n_support_requests.id). Its own statement, and errno 1054
+ * (column missing: schema/20261216-triage-support-ticket.sql not run yet) is ignored, so the code can
+ * ship before the column and a missing column never loses the rest of the row's update.
+ */
+export async function setTriageTicket(id: number, ticketId: number): Promise<void> {
+  try {
+    await madhavi_pool.query(`UPDATE life_digital_triage_item SET support_ticket_id = ? WHERE id = ?`, [ticketId, id]);
+  } catch (err: any) {
+    if (err?.errno !== 1054) throw err;
+  }
+}
+
+/**
  * When Madhavi last acknowledged this topic in this conversation. Per topic (user decision 2026-12-15):
  * a new question on another topic gets its own "our team will get back to you", so a hand-off never goes
  * silent; the same topic again within ACK_COOLDOWN_MS is not acknowledged twice.
@@ -48,6 +61,14 @@ export async function lastAckAt(channel: string, conversation_ref: string, topic
     [channel, conversation_ref, topic],
   );
   return rows[0]?.at ? new Date(rows[0].at) : null;
+}
+
+/** Every topic's audience and switch, for the apps' "I can help with" chips (cached by the caller). */
+export async function listTopicSettings(): Promise<TopicSetting[]> {
+  const [rows] = await madhavi_pool.query<RowDataPacket[]>(
+    `SELECT topic, audience, mode, locked_human FROM life_digital_triage_topic_config ORDER BY topic`,
+  );
+  return rows.map((r) => ({ topic: String(r.topic), audience: String(r.audience), mode: String(r.mode), locked_human: !!r.locked_human }));
 }
 
 let configCache: { at: number; map: Map<string, TopicConfig> } | null = null;

@@ -3,7 +3,7 @@
 //   hp-backend    TRIAGE_HP_URL      (e.g. http://127.0.0.1:4000)  /internal/chat-triage/*
 // Both use the bearer MADHAVI_TRIAGE_TOKEN. Calls never throw: { ok, status, data }.
 import { logger } from "../utils/logger";
-import type { TriageChannel, ChatState } from "./triage.rules";
+import type { TriageChannel, ChatState, TicketResult } from "./triage.rules";
 
 const TIMEOUT_MS = 15000;
 
@@ -119,14 +119,34 @@ export async function lookupFacts(audience: "client" | "caregiver", topic: strin
   return audience === "client" ? (r.data?.data?.facts ?? null) : (r.data?.facts ?? null);
 }
 
+/**
+ * Raise the client's support ticket for a hand-off (server /internal/api/wa-triage/support-ticket, which
+ * goes through the client app's createTicket: booking gate, duplicate gate, CM push, ops Slack).
+ * Both channels use the server: tickets live in lifecirclefamily whatever chat the message came from.
+ */
+export async function raiseTicket(body: {
+  user_id: number; kind: string; summary: string; message: string; channel: "wa_business" | "app_chat";
+  conversation_ref: string; severity: string;
+}): Promise<{ ticket: TicketResult | null; error: string | null }> {
+  const r = await server("/internal/api/wa-triage/support-ticket", "POST", body);
+  const t = r.data?.data?.ticket;
+  if (r.ok && t?.id) {
+    return { ticket: { id: Number(t.id), status: t.status, type_name: t.type_name, booking_id: t.booking_id ?? null, note: t.note ?? null }, error: null };
+  }
+  return { ticket: null, error: r.status ? `${r.status} ${String(r.data?.message || "refused").slice(0, 120)}` : "server not reachable" };
+}
+
 /** Send Madhavi's message. `stale` = the person wrote again or staff answered first. */
 // ack=true: an acknowledgement only; the chat stays in the staff "awaiting reply" queues.
-export async function sendReply(channel: TriageChannel, ref: string, sourceMsgId: string, text: string, opts: { markRead: boolean; ack: boolean }) {
+// topic: what an ANSWER was about; app chat stores it so the app can offer follow-up questions.
+export async function sendReply(channel: TriageChannel, ref: string, sourceMsgId: string, text: string, opts: { markRead: boolean; ack: boolean; topic?: string | null }) {
   let r: CallResult;
   if (channel === "wa_business")
     r = await server(`/internal/api/wa-triage/conversations/${ref}/reply`, "POST", { text, wamid: sourceMsgId, mark_read: opts.markRead, ack: opts.ack });
   else if (channel === "app_chat")
-    r = await hp(`/internal/chat-triage/threads/${ref}/reply`, "POST", { text, message_id: Number(sourceMsgId), ack: opts.ack });
+    r = await hp(`/internal/chat-triage/threads/${ref}/reply`, "POST", {
+      text, message_id: Number(sourceMsgId), ack: opts.ack, ...(opts.topic && !opts.ack ? { topic: opts.topic } : {}),
+    });
   else if (channel === "wa_group")
     r = await hp(`/internal/chat-triage/groups/${ref}/reply`, "POST", { text });
   else return { ok: false, stale: false };

@@ -8,7 +8,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
-import { TRIAGE_TOPICS, isAfterHours, type Classification, type SenderType, type TriageChannel } from "./triage.rules";
+import { TRIAGE_TOPICS, SERVICE_REQUESTS, isAfterHours, type Classification, type SenderType, type TriageChannel } from "./triage.rules";
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 60_000, maxRetries: 1 });
 const MODEL = () => process.env.TRIAGE_MODEL || "claude-opus-5-5";
@@ -25,6 +25,7 @@ const ClassificationSchema = z.object({
   summary: z.string(),
   restricted: z.boolean(),
   handoff_reply: z.string(),
+  service_request: z.enum(SERVICE_REQUESTS),
 });
 
 const CLASSIFY_SYSTEM = `You triage messages sent to LifeCircle, an Indian home-care company. Clients (families) book caregivers (home attendants / nurses) who are managed by Care Managers (CM). Caregivers (independent contractors) also message us about their payments, leave and duty.
@@ -66,6 +67,12 @@ route (your suggestion; code rules decide):
 confidence: 0 to 1, how sure you are about topic and route.
 language: the language to reply in — "en", "hi" (Devanagari Hindi), "hinglish" (Hindi in Latin script), "te" (Telugu), or another ISO code.
 summary: one line in English for the support team.
+
+service_request: what the latest message clearly asks us to DO about the service, now:
+- cancel: stop the service for good / not continue / end it (from a date or right away)
+- hold: pause it for some days and restart later (travel, hospital stay, family visiting)
+- replacement: change or replace the caregiver
+- none: anything else, including a threat ("if this continues I will stop"), a question about how cancelling or pausing works, or a complaint without a request
 
 restricted: true only when the latest message asks for information this sender may not see:
 - anyone else's personal details or records (other clients, patients, caregivers or staff), or a search for people ("find users named …");

@@ -1,4 +1,4 @@
-import type { Express } from "express";
+import type { Express, Request, Response } from "express";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isCaregiverPhoneNumber } from "./services/lc-caregivers.service";
 import { isLCMemberPhoneNumber } from "./services/lc-caremanager.service";
@@ -38,6 +38,8 @@ import type { AgentRunTrigger } from "./models/lc-agent-audit.model";
 import { runTriage, groupsEnabled, triageEnabled, dryRun as triageDryRun, type TriageInbound } from "./services/triage.service";
 import { runSlaReminders } from "./services/triage.reminders";
 import { getGroup } from "./services/triage.backends";
+import { listTopicSettings } from "./models/triage.model";
+import { buildCapabilities } from "./services/triage.rules";
 
 // Debounce window: if more messages arrive for the same chat within this
 // window, they collapse into a single agent run after the last one.
@@ -296,13 +298,33 @@ export async function madhavi_server(app: Express) {
     });
   };
 
-  app.post("/madhavi/agents/triage/inbound", (req, res) => {
+  // Bearer MADHAVI_TRIAGE_TOKEN (the backends' shared token). Fails closed: unset → 503.
+  const triageAuthorized = (req: Request, res: Response): boolean => {
     const expected = process.env.MADHAVI_TRIAGE_TOKEN || "";
     const given = String(req.get("authorization") || "").replace(/^Bearer\s+/i, "");
-    if (!expected) return res.status(503).json({ error: "not_configured" });
+    if (!expected) { res.status(503).json({ error: "not_configured" }); return false; }
     const a = createHash("sha256").update(given).digest();
     const b = createHash("sha256").update(expected).digest();
-    if (!given || !timingSafeEqual(a, b)) return res.status(401).json({ error: "unauthorized" });
+    if (!given || !timingSafeEqual(a, b)) { res.status(401).json({ error: "unauthorized" }); return false; }
+    return true;
+  };
+
+  // GET /madhavi/agents/triage/capabilities: what Madhavi answers, for the apps' "I can help with" chips
+  // (hp-backend caches it and serves it to the client and partner apps). Topic settings come from
+  // life_digital_triage_topic_config, so switching a topic changes the chips without an app release.
+  app.get("/madhavi/agents/triage/capabilities", async (req, res) => {
+    if (!triageAuthorized(req, res)) return;
+    try {
+      const rows = await listTopicSettings();
+      return res.json(buildCapabilities(rows, triageEnabled() && !triageDryRun()));
+    } catch (err: any) {
+      logger.error(`[triage] capabilities failed: ${err?.code || err?.name || "error"}`);
+      return res.status(500).json({ error: "internal_error" });
+    }
+  });
+
+  app.post("/madhavi/agents/triage/inbound", (req, res) => {
+    if (!triageAuthorized(req, res)) return;
 
     const p = req.body || {};
     if (!["wa_business", "app_chat"].includes(p.channel) || !p.conversation_ref || !p.source_msg_id)

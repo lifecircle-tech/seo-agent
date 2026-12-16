@@ -9,13 +9,14 @@
 import { logger } from "../utils/logger";
 import { postToSlackChannel } from "../../MCPs/services/slack.service";
 import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
-import { insertTriageItem, updateTriageItem, lastAckAt, getTopicConfig } from "../models/triage.model";
+import { insertTriageItem, updateTriageItem, setTriageTicket, lastAckAt, getTopicConfig } from "../models/triage.model";
 import {
   isClosingMessage, decideRoute, shouldAck, ackCooldownApplies, safeHandoffReply, shouldDecline, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
+  ticketKind, shouldRaiseTicket, ticketSlackLine,
   type TriageChannel, type SenderType, type Classification, type RouteDecision,
 } from "./triage.rules";
 import {
-  identifyPhone, getContext, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, type IdentityMatch,
+  identifyPhone, getContext, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket, type IdentityMatch,
 } from "./triage.backends";
 import { classifyMessage, draftAnswer, type Usage } from "./triage.ai";
 
@@ -37,6 +38,9 @@ export const triageEnabled = () => String(process.env.TRIAGE_ENABLED || "").toLo
 const enabled = triageEnabled;
 // Safe default: a missing or mistyped TRIAGE_SEND must never make Madhavi live.
 export const dryRun = () => !sendIsOn(process.env.TRIAGE_SEND);
+// Support tickets from hand-offs: only "on" raises them (off by default, like TRIAGE_SEND), so new code
+// can ship before the live test. Off: the Slack hand-off says which ticket it would have raised.
+export const ticketsOn = () => sendIsOn(process.env.TRIAGE_TICKETS);
 export const groupsEnabled = () => String(process.env.TRIAGE_GROUPS || "").toLowerCase() === "true";
 // Copy 1:1 answers to the client's WhatsApp group (on unless set to false).
 const shareToGroup = () => String(process.env.TRIAGE_SHARE_TO_GROUP || "true").toLowerCase() !== "false";
@@ -86,7 +90,7 @@ const aiFailure = (err: any): string => {
   return kind && kind !== "Error" ? kind : String(err?.message || err || "error").slice(0, 80);
 };
 
-async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null) {
+async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null, ticketLine: string | null = null) {
   const icon = d.urgent ? ":rotating_light:" : ":speech_balloon:";
   const where = CHANNEL_LABEL[p.channel];
   const text = [
@@ -94,6 +98,7 @@ async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summ
     `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerLine(ownerName)}`,
     `*Message:* ${String(p.text || `[${p.media_type || "media"}]`).slice(0, 600)}`,
     c.summary ? `*Summary:* ${c.summary}` : null,
+    ticketLine,
     `_Madhavi did not answer: ${d.reason}._${dryRun() ? " (dry run)" : ""}`,
   ].filter(Boolean).join("\n");
   const r = await postToSlackChannel(handoffPurpose(c.topic, d.urgent), text, "posted");
@@ -175,8 +180,8 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
   const now = new Date();
   const usage: Usage = { input_tokens: 0, output_tokens: 0 };
   const add = (u?: Usage) => { if (u) { usage.input_tokens += u.input_tokens; usage.output_tokens += u.output_tokens; } };
-  const send = async (text: string, ack: boolean) =>
-    dryRun() ? { ok: true, stale: false } : sendReply(p.channel, p.conversation_ref, p.source_msg_id, text, { markRead: !ack, ack });
+  const send = async (text: string, ack: boolean, topic: string | null = null) =>
+    dryRun() ? { ok: true, stale: false } : sendReply(p.channel, p.conversation_ref, p.source_msg_id, text, { markRead: !ack, ack, topic });
 
   try {
     // 1. thanks / ok / 👍 → close quietly
@@ -273,7 +278,7 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
         }
       }
       if (reply) {
-        const r = await send(reply, false);
+        const r = await send(reply, false, c.topic);
         await updateTriageItem(itemId, {
           reply_text: reply,
           status: dryRun() ? "dry_run" : r.stale ? "closed" : r.ok ? "answered" : "failed",
@@ -311,7 +316,26 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
       if (r.ok && !r.stale) ackedAt = now;
       await updateTriageItem(itemId, { reply_text: ack });
     }
-    if (!d.silent) await notifyTeam(p, who, c, d, ownerName);
+    // 5b. a client's cancel / complaint / money hand-off also raises their support ticket, so the CM gets it
+    //     in the CM app like an app-raised ticket (user decision 2026-12-15). Dry run or TRIAGE_TICKETS not on:
+    //     say which, raise none.
+    let ticketLine: string | null = null;
+    const kind = ticketKind(c);
+    if (kind && shouldRaiseTicket({ channel: p.channel, senderType: who.type, clientUserId: who.clientUserId, decision: d })) {
+      if (dryRun()) ticketLine = ticketSlackLine({ kind, dryRun: true });
+      else if (!ticketsOn()) ticketLine = ticketSlackLine({ kind, dryRun: false, switchedOff: true });
+      else {
+        const t = await raiseTicket({
+          user_id: who.clientUserId as number, kind, summary: String(c.summary || "").slice(0, 240),
+          message: String(p.text || "").slice(0, 4000), channel: p.channel as "wa_business" | "app_chat",
+          conversation_ref: p.conversation_ref, severity: c.severity,
+        });
+        ticketLine = ticketSlackLine({ kind, dryRun: false, result: t.ticket, error: t.error });
+        if (t.ticket) await setTriageTicket(itemId, t.ticket.id);
+        else logger.error(`[triage] support ticket not raised for ${p.channel}#${p.conversation_ref}: ${t.error}`);
+      }
+    }
+    if (!d.silent) await notifyTeam(p, who, c, d, ownerName, ticketLine);
     await updateTriageItem(itemId, {
       status: dryRun() ? "dry_run" : "handed_off", owner_name: ownerName,
       sla_due_at: slaDueAt(now, sla, d.urgent), acked_at: ackedAt,

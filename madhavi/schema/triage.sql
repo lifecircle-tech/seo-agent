@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS life_digital_triage_item (
     resolved_at         DATETIME        NULL,
     agent_run_id        BIGINT UNSIGNED NULL, -- life_digital_agent_run.id
     shared_group_count  TINYINT UNSIGNED NULL, -- client WA groups the 1:1 answer was copied to
+    support_ticket_id   BIGINT UNSIGNED NULL, -- lifecirclefamily n_support_requests.id this hand-off raised or matched
     staff_feedback      VARCHAR(10)     NULL, -- good, bad
     staff_feedback_by   VARCHAR(150)    NULL,
     error               TEXT            NULL,

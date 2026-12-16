@@ -5,6 +5,7 @@
 //   - health & safety, complaints / cancellation, money disputes → always a person
 //   - client groups: short non-sensitive replies only, never money or medical
 //   - generic acknowledgement for hand-offs, at most once per 4h per topic in a conversation ("other": every time)
+//   - a client's 1:1 hand-off on cancel / complaint / money dispute also raises their support ticket (2026-12-15)
 
 export const TRIAGE_CHANNELS = ["wa_business", "app_chat", "wa_group", "madhavi_cg"] as const;
 export type TriageChannel = (typeof TRIAGE_CHANNELS)[number];
@@ -171,7 +172,12 @@ export interface Classification {
   restricted?: boolean;
   /** Madhavi's own words if a person takes over, or the polite refusal when restricted. */
   handoff_reply?: string;
+  /** What the person clearly asks us to DO about the service: decides the support ticket type. */
+  service_request?: ServiceRequest;
 }
+
+export const SERVICE_REQUESTS = ["cancel", "hold", "replacement", "none"] as const;
+export type ServiceRequest = (typeof SERVICE_REQUESTS)[number];
 
 export interface RouteInput {
   channel: TriageChannel;
@@ -366,6 +372,92 @@ export const CHANNEL_LABEL: Record<string, string> = {
 
 /** Caregiver hand-offs are picked up in Support → Chat Support (user decision 2026-12-15). */
 export const CHAT_SUPPORT_OWNER = "Chat Support";
+
+// ─── 4b. support ticket on a client hand-off (user decision 2026-12-15) ─────
+
+/** Hand-off topics that also raise the client's support ticket, so the CM gets it in the CM app. */
+export const TICKET_TOPICS: ReadonlySet<string> = new Set(["service_cancel", "complaint", "money_dispute"]);
+/** A cancel / hold / replacement ticket starts the CM's booking workflow, so it needs a clear request. */
+export const MIN_TICKET_CONFIDENCE = 0.8;
+export type TicketKind = "cancel" | "hold" | "replacement" | "payment" | "other";
+
+/**
+ * Which ticket a hand-off raises, or null for none. Money disputes → payment. A clear cancel / pause /
+ * change-of-caregiver request (sure enough) → that booking ticket. Any other complaint or cancel-topic
+ * message → "other", so the CM still gets it without Madhavi starting a booking change on a guess.
+ */
+export function ticketKind(c: Pick<Classification, "topic" | "confidence" | "service_request">): TicketKind | null {
+  if (!TICKET_TOPICS.has(c.topic)) return null;
+  if (c.topic === "money_dispute") return "payment";
+  const req = c.service_request;
+  if (c.confidence >= MIN_TICKET_CONFIDENCE && (req === "cancel" || req === "hold" || req === "replacement")) return req;
+  return "other";
+}
+
+/**
+ * Raise a ticket only for a known client (or patient) writing 1:1, on a hand-off that reaches a person.
+ * Not for groups (the CM is in the group), caregivers (they go to Chat Support), emergencies (urgent
+ * alert instead) or a silenced topic.
+ */
+export function shouldRaiseTicket(x: {
+  channel: TriageChannel; senderType: SenderType; clientUserId: number | null; decision: RouteDecision;
+}): boolean {
+  return (x.channel === "wa_business" || x.channel === "app_chat")
+    && (x.senderType === "client" || x.senderType === "patient") && !!x.clientUserId
+    && x.decision.route === "HUMAN" && !x.decision.urgent && !x.decision.silent;
+}
+
+export interface TicketResult {
+  id: number;
+  status: "created" | "existing";
+  type_name: string;
+  booking_id: number | null;
+  note: string | null;
+}
+
+/** The hand-off's Slack line about the ticket. */
+/** [switchedOff]: Madhavi sends for real but TRIAGE_TICKETS is not on, so staff see what she would raise. */
+export function ticketSlackLine(t: {
+  kind: TicketKind; dryRun: boolean; switchedOff?: boolean; result?: TicketResult | null; error?: string | null;
+}): string {
+  const label = t.kind === "cancel" ? "cancel booking" : t.kind === "hold" ? "hold booking" : t.kind;
+  if (t.dryRun) return `*Ticket:* would raise a ${label} ticket (dry run)`;
+  if (t.switchedOff) return `*Ticket:* would raise a ${label} ticket (tickets not switched on yet)`;
+  if (!t.result) return `*Ticket:* could not be raised (${t.error || "server not reachable"}): please raise it by hand`;
+  const r = t.result;
+  const on = r.booking_id ? ` on booking ${r.booking_id}` : "";
+  const line = r.status === "existing"
+    ? `*Ticket:* #${r.id} (${r.type_name}${on}) is already open, no new ticket`
+    : `*Ticket:* #${r.id} raised (${r.type_name}${on}), sent to the CM app`;
+  return r.note ? `${line}\n_${r.note}_` : line;
+}
+
+// ─── 4c. what Madhavi can do, for the apps' chat chips (user decision 2026-12-16) ─────
+
+export interface TopicSetting { topic: string; audience: string; mode: string; locked_human: boolean | number }
+export interface Capabilities {
+  /** Madhavi really answers (TRIAGE_ENABLED and TRIAGE_SEND=on): the apps may introduce her by name. */
+  live: boolean;
+  name: string;
+  /** Every topic that is not switched off. answers = Madhavi replies from records; else the team does. */
+  topics: { topic: string; audience: string; answers: boolean }[];
+}
+
+/**
+ * The apps show a chip per topic: "I answer instantly" when Madhavi answers it, "our team will help"
+ * when a person does. Same rules as decideRoute: human-only topics and locked ones are never "answers".
+ * A topic switched off is left out entirely.
+ */
+export function buildCapabilities(rows: TopicSetting[], live: boolean): Capabilities {
+  const topics = rows
+    .filter((r) => r.mode !== "off")
+    .map((r) => ({
+      topic: r.topic,
+      audience: r.audience,
+      answers: r.mode === "auto" && !r.locked_human && !HUMAN_ONLY_TOPICS.has(r.topic as TriageTopic),
+    }));
+  return { live, name: "Madhavi", topics };
+}
 
 /** Which Slack channel a hand-off goes to: emergencies → urgent, new enquiries → #leads-others, rest → triage. */
 export function handoffPurpose(topic: string | null, urgent: boolean): "triage" | "triage_urgent" | "leads" {
