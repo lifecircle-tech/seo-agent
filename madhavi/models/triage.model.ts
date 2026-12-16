@@ -63,6 +63,20 @@ export async function lastAckAt(channel: string, conversation_ref: string, topic
   return rows[0]?.at ? new Date(rows[0].at) : null;
 }
 
+/**
+ * When Madhavi last wrote in this conversation, on any topic: an acknowledgement or nudge (acked_at),
+ * an answer or a polite refusal (answered_at). null = she never has. For the nudge.
+ */
+export async function lastMadhaviAt(channel: string, conversation_ref: string): Promise<Date | null> {
+  const [rows] = await madhavi_pool.query<RowDataPacket[]>(
+    `SELECT MAX(acked_at) AS acked, MAX(answered_at) AS answered
+       FROM life_digital_triage_item WHERE channel = ? AND conversation_ref = ?`,
+    [channel, conversation_ref],
+  );
+  const times = [rows[0]?.acked, rows[0]?.answered].filter(Boolean).map((v) => new Date(v).getTime());
+  return times.length ? new Date(Math.max(...times)) : null;
+}
+
 /** Every topic's audience and switch, for the apps' "I can help with" chips (cached by the caller). */
 export async function listTopicSettings(): Promise<TopicSetting[]> {
   const [rows] = await madhavi_pool.query<RowDataPacket[]>(
@@ -74,12 +88,33 @@ export async function listTopicSettings(): Promise<TopicSetting[]> {
 let configCache: { at: number; map: Map<string, TopicConfig> } | null = null;
 const CONFIG_TTL_MS = 60_000;
 
-/** Topic switches, cached for a minute so a change in the table applies without a deploy. */
+const CONFIG_COLUMNS = "topic, mode, sla_minutes, allowed_in_group, locked_human";
+
+// notice_until is typed by ops by hand in IST ('2026-12-19 00:00:00'), but the pool reads DATETIME as
+// UTC (timezone "Z"), so the value read is 5½ hours late: take the offset back off.
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const istWallClock = (v: unknown): Date | null => {
+  if (!v) return null;
+  const t = new Date(v as string).getTime();
+  return Number.isFinite(t) ? new Date(t - IST_OFFSET_MS) : null;
+};
+
+/**
+ * Topic switches and ops' notices, cached for a minute so a change in the table applies without a
+ * deploy. errno 1054 (notice columns missing: schema/20261216-triage-topic-notice.sql not run yet):
+ * read without them, so the code can ship first.
+ */
 export async function getTopicConfig(): Promise<Map<string, TopicConfig>> {
   if (configCache && Date.now() - configCache.at < CONFIG_TTL_MS) return configCache.map;
-  const [rows] = await madhavi_pool.query<RowDataPacket[]>(
-    `SELECT topic, mode, sla_minutes, allowed_in_group, locked_human FROM life_digital_triage_topic_config`,
-  );
+  let rows: RowDataPacket[];
+  try {
+    [rows] = await madhavi_pool.query<RowDataPacket[]>(
+      `SELECT ${CONFIG_COLUMNS}, notice, notice_until FROM life_digital_triage_topic_config`,
+    );
+  } catch (err: any) {
+    if (err?.errno !== 1054) throw err;
+    [rows] = await madhavi_pool.query<RowDataPacket[]>(`SELECT ${CONFIG_COLUMNS} FROM life_digital_triage_topic_config`);
+  }
   const map = new Map<string, TopicConfig>();
   for (const r of rows)
     map.set(r.topic, {
@@ -88,6 +123,8 @@ export async function getTopicConfig(): Promise<Map<string, TopicConfig>> {
       sla_minutes: Number(r.sla_minutes),
       allowed_in_group: !!r.allowed_in_group,
       locked_human: !!r.locked_human,
+      notice: r.notice ? String(r.notice) : null,
+      notice_until: istWallClock(r.notice_until),
     });
   configCache = { at: Date.now(), map };
   return map;

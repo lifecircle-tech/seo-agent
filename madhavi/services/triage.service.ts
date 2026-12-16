@@ -9,14 +9,16 @@
 import { logger } from "../utils/logger";
 import { postToSlackChannel } from "../../MCPs/services/slack.service";
 import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
-import { insertTriageItem, updateTriageItem, setTriageTicket, lastAckAt, getTopicConfig } from "../models/triage.model";
+import { insertTriageItem, updateTriageItem, setTriageTicket, lastAckAt, lastMadhaviAt, getTopicConfig } from "../models/triage.model";
 import {
-  isClosingMessage, decideRoute, shouldAck, ackCooldownApplies, safeHandoffReply, shouldDecline, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
-  ticketKind, shouldRaiseTicket, ticketSlackLine,
-  type TriageChannel, type SenderType, type Classification, type RouteDecision,
+  isClosingMessage, isTemplateButtonTap, decideRoute, shouldAck, ackCooldownApplies, safeHandoffReply, shouldDecline, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
+  ticketKind, shouldRaiseTicket, ticketSlackLine, lookupAudience, activeNotice, activeNotices, withNotice,
+  waitingSince, shouldNudge, nudgeText, waitedFor, NUDGE_SLA_MINUTES, leadOwnerApplies, advisorOwnerName, leadNoteText,
+  type TriageChannel, type SenderType, type Classification, type RouteDecision, type LeadOwner,
 } from "./triage.rules";
 import {
-  identifyPhone, getContext, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket, type IdentityMatch,
+  identifyPhone, getConversation, getChatState, postLeadNote, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket,
+  type IdentityMatch, type ConversationContext,
 } from "./triage.backends";
 import { classifyMessage, draftAnswer, type Usage } from "./triage.ai";
 
@@ -44,8 +46,6 @@ export const ticketsOn = () => sendIsOn(process.env.TRIAGE_TICKETS);
 export const groupsEnabled = () => String(process.env.TRIAGE_GROUPS || "").toLowerCase() === "true";
 // Copy 1:1 answers to the client's WhatsApp group (on unless set to false).
 const shareToGroup = () => String(process.env.TRIAGE_SHARE_TO_GROUP || "true").toLowerCase() !== "false";
-
-const CAREGIVER_TOPICS = new Set(["salary_payment", "payment_breakup", "advance_request", "leave_request", "duty_booking", "documents_info", "training_status"]);
 
 interface Who {
   type: SenderType;
@@ -90,14 +90,19 @@ const aiFailure = (err: any): string => {
   return kind && kind !== "Error" ? kind : String(err?.message || err || "error").slice(0, 80);
 };
 
-async function notifyTeam(p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null, ticketLine: string | null = null) {
-  const icon = d.urgent ? ":rotating_light:" : ":speech_balloon:";
+async function notifyTeam(
+  p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null,
+  ticketLine: string | null = null, extra: { advisor?: boolean; nudgeLine?: string | null; notice?: string | null } = {},
+) {
+  const icon = d.urgent ? ":rotating_light:" : extra.nudgeLine ? ":warning:" : ":speech_balloon:";
   const where = CHANNEL_LABEL[p.channel];
   const text = [
-    `${icon} *${d.urgent ? "URGENT — " : ""}${c.topic.replace(/_/g, " ")}* (${c.severity}) · ${where} #${p.conversation_ref}`,
-    `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerLine(ownerName)}`,
+    `${icon} *${d.urgent ? "URGENT — " : extra.nudgeLine ? "STILL WAITING — " : ""}${c.topic.replace(/_/g, " ")}* (${c.severity}) · ${where} #${p.conversation_ref}`,
+    `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerLine(ownerName, extra.advisor)}`,
     `*Message:* ${String(p.text || `[${p.media_type || "media"}]`).slice(0, 600)}`,
     c.summary ? `*Summary:* ${c.summary}` : null,
+    extra.nudgeLine ?? null,
+    extra.notice ? `*Team notice shown:* ${extra.notice}` : null,
     ticketLine,
     `_Madhavi did not answer: ${d.reason}._${dryRun() ? " (dry run)" : ""}`,
   ].filter(Boolean).join("\n");
@@ -123,15 +128,55 @@ async function notifyDeclined(p: TriageInbound, who: Who, c: Classification & { 
   }
 }
 
-const ownerLine = (ownerName: string | null) =>
-  !ownerName ? "" : ownerName === CHAT_SUPPORT_OWNER ? " · *Owner:* Chat Support (Support → Chat Support)" : ` · *CM:* ${ownerName}`;
+const ownerLine = (ownerName: string | null, advisor = false) =>
+  !ownerName ? "" : ownerName === CHAT_SUPPORT_OWNER ? " · *Owner:* Chat Support (Support → Chat Support)"
+    : advisor ? ` · *Advisor:* ${ownerName.replace(/ \(advisor\)$/, "")} (PCA follow-up)` : ` · *CM:* ${ownerName}`;
+
+/**
+ * The PCA advisor owns this chat (leadOwnerApplies): the note goes in the lead's Slack booking thread,
+ * where the advisor's calls post. Dry run never posts there (advisors would act on it). true = posted.
+ */
+async function notifyAdvisor(p: TriageInbound, owner: LeadOwner, text: string): Promise<boolean> {
+  if (dryRun() || !owner.has_thread) return false;
+  try {
+    return await postLeadNote(p.conversation_ref, text);
+  } catch (err) {
+    logger.error("[triage] lead note failed:", err);
+    return false;
+  }
+}
+
+/**
+ * The cooldown held the acknowledgement back: is the person still waiting? Madhavi wrote before, the
+ * team has not replied since, and an hour has passed or 3 messages came in. null = no nudge (also when
+ * the chat could not be read). Never throws.
+ */
+async function nudgeCheck(p: TriageInbound, now: Date): Promise<{ incoming: number; waited: string } | null> {
+  try {
+    const last = await lastMadhaviAt(p.channel, p.conversation_ref);
+    if (!last) return null;
+    const chat = await getChatState(p.channel, p.conversation_ref);
+    if (!chat) return null;
+    const w = waitingSince(chat);
+    if (!shouldNudge({ lastMadhaviAt: last, now, incoming: w.incoming, staffReplied: w.staffReplied, open: chat.open })) return null;
+    return { incoming: w.incoming, waited: waitedFor(last, now) };
+  } catch (err) {
+    logger.error("[triage] nudge check failed:", err);
+    return null;
+  }
+}
 
 /**
  * A new enquiry Madhavi answered from the FAQ is still a sales lead: post it with the reply to #leads-others
  * (Slack purpose "leads"), so sales follows up as the reply promised. Hand-offs post on their own. Never throws.
  */
-async function notifyLead(p: TriageInbound, who: Who, c: Classification & { summary?: string }, reply: string) {
+async function notifyLead(p: TriageInbound, who: Who, c: Classification & { summary?: string }, reply: string, owner: LeadOwner | null = null) {
   try {
+    // A lead an advisor is already following up: tell that advisor in the lead's thread instead.
+    if (owner && await notifyAdvisor(p, owner, leadNoteText({
+      conversationRef: p.conversation_ref, topic: c.topic, severity: c.severity, message: String(p.text || ""),
+      summary: c.summary, madhaviSaid: reply, owner, answered: true,
+    }))) return;
     const text = [
       `:wave: *New enquiry answered from FAQ* · ${CHANNEL_LABEL[p.channel]} #${p.conversation_ref}`,
       `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})`,
@@ -184,6 +229,12 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
     dryRun() ? { ok: true, stale: false } : sendReply(p.channel, p.conversation_ref, p.source_msg_id, text, { markRead: !ack, ack, topic });
 
   try {
+    // 0. a tap on one of our template buttons → its own flow replies; record it and stop (no Slack, no close)
+    if (isTemplateButtonTap(p.media_type)) {
+      await updateTriageItem(itemId, { route: "SKIP", route_reason: `${p.media_type} tap: its template's flow replies`, status: "skipped" });
+      return;
+    }
+
     // 1. thanks / ok / 👍 → close quietly
     if (isClosingMessage(p.text, p.media_type)) {
       const r = dryRun() ? { ok: true, stale: false } : await closeConversation(p.channel, p.conversation_ref, p.source_msg_id);
@@ -208,10 +259,16 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
     const textual = !p.media_type || p.media_type === "text";
     let c: (Classification & { summary?: string }) | null = null;
     let aiError: string | null = null;
+    // Read once, when first needed: the messages for the classifier, the PCA advisor for a hand-off.
+    let conv: ConversationContext | null = null;
+    const conversation = async () => (conv ??= await getConversation(p.channel, p.conversation_ref));
+    const config = await getTopicConfig();
     if (textual && p.text) {
-      const context = await getContext(p.channel, p.conversation_ref);
+      const context = (await conversation()).messages;
       try {
-        const r = await classifyMessage({ channel: p.channel, senderType: who.type, senderName: who.name, context, text: p.text });
+        const r = await classifyMessage({
+          channel: p.channel, senderType: who.type, senderName: who.name, context, text: p.text, notices: activeNotices(config, now),
+        });
         if (r) { c = r.classification; add(r.usage); }
       } catch (err) {
         // Model unreachable (bad key, outage, timeout): a person takes the message, with the usual
@@ -225,7 +282,6 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
       summary: aiError ? "not classified: AI unavailable" : textual ? "could not classify" : `${p.media_type} message`,
     };
 
-    const config = await getTopicConfig();
     // An AI failure always reaches a person: it skips the topic config, so a topic switched off cannot silence it.
     let d: RouteDecision = aiError
       ? { route: "HUMAN", reason: `AI unavailable (${aiError})`, ack: true, urgent: false, silent: false }
@@ -260,16 +316,20 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
       return;
     }
 
-    // 4. routine → answer from the person's own records
+    // 4. routine → answer from the person's own records (and ops' notice for the topic, when there is one)
+    const notice = d.urgent ? null : activeNotice(config.get(c.topic), now);
     if (d.route === "AUTO_ANSWER") {
-      const caregiver = CAREGIVER_TOPICS.has(c.topic);
-      const id = caregiver ? who.hpUniqueId : c.topic === "new_enquiry" ? 0 : who.clientUserId;
-      const facts = id === null ? undefined : await lookupFacts(caregiver ? "caregiver" : "client", c.topic, id);
+      const audience = lookupAudience(c.topic, who.type);
+      const id = audience === "caregiver" ? who.hpUniqueId : c.topic === "new_enquiry" ? 0 : who.clientUserId;
+      const facts = id === null ? undefined : await lookupFacts(audience, c.topic, id);
       let reply: string | null = null;
       let draftError: string | null = null;
-      if (facts) {
+      if (facts || notice) {
         try {
-          const a = await draftAnswer({ channel: p.channel, topic: c.topic, language: c.language || "en", firstName: firstName(who.name), question: p.text || "", facts });
+          const a = await draftAnswer({
+            channel: p.channel, topic: c.topic, language: c.language || "en", firstName: firstName(who.name), question: p.text || "",
+            facts: notice ? { records: facts ?? null, team_notice: notice } : facts,
+          });
           add(a.usage);
           reply = a.reply;
         } catch (err) {
@@ -287,7 +347,10 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
           error: r.ok || r.stale ? null : "send failed",
         });
         if (r.ok && !r.stale) await shareAnswerWithTeam(p, who, reply, itemId);
-        if (r.ok && !r.stale && c.topic === "new_enquiry") await notifyLead(p, who, c, reply);
+        if (r.ok && !r.stale && c.topic === "new_enquiry") {
+          const lo = p.channel === "wa_business" ? (await conversation()).leadOwner : null;
+          await notifyLead(p, who, c, reply, leadOwnerApplies({ channel: p.channel, senderType: who.type, hasCm: false, leadOwner: lo }) ? lo : null);
+        }
         if (r.ok || r.stale) return;
       }
       // nothing to answer from, or the send failed → a person takes it
@@ -300,21 +363,48 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
 
     // 5. hand-off: acknowledgement + Slack + owner + SLA
     let ownerName: string | null = null;
+    let advisor: LeadOwner | null = null;
     if (who.type === "caregiver") ownerName = CHAT_SUPPORT_OWNER;
-    else if (who.clientUserId && !CAREGIVER_TOPICS.has(c.topic)) {
+    else if (who.clientUserId && lookupAudience(c.topic, who.type) === "client") {
       const cm = await lookupFacts("client", "cm_contact", who.clientUserId);
       ownerName = (cm && (cm.name || cm.emp_name || cm.fullName)) || null;
     }
-    const sla = config.get(c.topic)?.sla_minutes ?? 240;
+    // 5a. no CM and not a caregiver: a PCA lead whose advisor followed up in this chat → the advisor owns it
+    if (!ownerName && p.channel === "wa_business" && who.type !== "staff") {
+      const lo = (await conversation()).leadOwner;
+      if (leadOwnerApplies({ channel: p.channel, senderType: who.type, hasCm: false, leadOwner: lo })) {
+        advisor = lo;
+        ownerName = advisorOwnerName(lo as LeadOwner);
+      }
+    }
+    let sla = config.get(c.topic)?.sla_minutes ?? 240;
     let ackedAt: Date | null = null;
-    if (!d.silent && d.ack && (d.urgent || shouldAck(ackCooldownApplies(c.topic) ? await lastAckAt(p.channel, p.conversation_ref, c.topic) : null, now))) {
-      // Madhavi's own words for this message when they are safe to send; emergencies and anything the
-      // model could not word safely keep the fixed line (ackText), which promises only what code does.
-      const ownWords = !d.urgent && !c.restricted ? safeHandoffReply(c.handoff_reply) : null;
-      const ack = ownWords ?? ackText(c.language, now, d.urgent);
-      const r = await send(ack, true);
-      if (r.ok && !r.stale) ackedAt = now;
-      await updateTriageItem(itemId, { reply_text: ack });
+    let sentText: string | null = null;
+    let nudgeLine: string | null = null;
+    if (!d.silent && d.ack) {
+      if (d.urgent || shouldAck(ackCooldownApplies(c.topic) ? await lastAckAt(p.channel, p.conversation_ref, c.topic) : null, now)) {
+        // Madhavi's own words for this message when they are safe to send; emergencies and anything the
+        // model could not word safely keep the fixed line (ackText), which promises only what code does.
+        // Ops' notice for the topic goes under it, as they wrote it.
+        const ownWords = !d.urgent && !c.restricted ? safeHandoffReply(c.handoff_reply) : null;
+        const ack = withNotice(ownWords ?? ackText(c.language, now, d.urgent), notice);
+        const r = await send(ack, true);
+        if (r.ok && !r.stale) { ackedAt = now; sentText = ack; }
+        await updateTriageItem(itemId, { reply_text: ack });
+      } else if (p.channel !== "wa_group") {
+        // 5b. acknowledged on this topic within 4 h, so no new acknowledgement; but the person is still
+        //     waiting (an hour, or 3 messages, and no reply from the team) → "still with our team, marked
+        //     urgent", and the hand-off is chased sooner (NUDGE_SLA_MINUTES), so the words are true.
+        const n = await nudgeCheck(p, now);
+        if (n) {
+          const text = withNotice(nudgeText(c.language, now), notice);
+          const r = await send(text, true);
+          if (r.ok && !r.stale) { ackedAt = now; sentText = text; sla = Math.min(sla, NUDGE_SLA_MINUTES); }
+          nudgeLine = `:warning: *Still waiting:* ${n.incoming} message${n.incoming === 1 ? "" : "s"} in, ${n.waited} since Madhavi's last reply, no reply from the team.`
+            + (r.ok && !r.stale ? " Madhavi told them it is marked urgent." : "");
+          await updateTriageItem(itemId, { reply_text: text, route_reason: `${d.reason}; nudged: still waiting` });
+        }
+      }
     }
     // 5b. a client's cancel / complaint / money hand-off also raises their support ticket, so the CM gets it
     //     in the CM app like an app-raised ticket (user decision 2026-12-15). Dry run or TRIAGE_TICKETS not on:
@@ -335,9 +425,17 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
         else logger.error(`[triage] support ticket not raised for ${p.channel}#${p.conversation_ref}: ${t.error}`);
       }
     }
-    if (!d.silent) await notifyTeam(p, who, c, d, ownerName, ticketLine);
+    if (!d.silent) {
+      // A PCA lead: the advisor hears it in the lead's booking thread. Emergencies, and any note that
+      // could not go there, also post to Madhavi's channel as usual.
+      const toAdvisor = advisor ? await notifyAdvisor(p, advisor, leadNoteText({
+        conversationRef: p.conversation_ref, topic: c.topic, severity: c.severity,
+        message: String(p.text || `[${p.media_type || "media"}]`), summary: c.summary, madhaviSaid: sentText, owner: advisor, answered: false,
+      })) : false;
+      if (!toAdvisor || d.urgent) await notifyTeam(p, who, c, d, ownerName, ticketLine, { advisor: !!advisor, nudgeLine, notice: sentText ? notice : null });
+    }
     await updateTriageItem(itemId, {
-      status: dryRun() ? "dry_run" : "handed_off", owner_name: ownerName,
+      status: dryRun() ? "dry_run" : "handed_off", owner_name: ownerName, owner_emp_id: advisor ? advisor.det_id : null,
       sla_due_at: slaDueAt(now, sla, d.urgent), acked_at: ackedAt,
     });
   } catch (err: any) {

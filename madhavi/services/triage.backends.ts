@@ -3,7 +3,7 @@
 //   hp-backend    TRIAGE_HP_URL      (e.g. http://127.0.0.1:4000)  /internal/chat-triage/*
 // Both use the bearer MADHAVI_TRIAGE_TOKEN. Calls never throw: { ok, status, data }.
 import { logger } from "../utils/logger";
-import type { TriageChannel, ChatState, TicketResult } from "./triage.rules";
+import type { TriageChannel, ChatState, TicketResult, LeadOwner } from "./triage.rules";
 
 const TIMEOUT_MS = 15000;
 
@@ -96,19 +96,47 @@ export async function getChatState(channel: TriageChannel, ref: string): Promise
   return undefined;
 }
 
-/** Recent messages of the conversation, oldest first: [{direction:'in'|'out', text}] */
-export async function getContext(channel: TriageChannel, ref: string): Promise<{ direction: string; text: string }[]> {
+export interface ConversationContext {
+  /** Recent messages, oldest first. */
+  messages: { direction: string; text: string }[];
+  /** WhatsApp only: the PCA advisor whose follow-up this chat answers, or null. */
+  leadOwner: LeadOwner | null;
+}
+
+/** Recent messages of the conversation, and for WhatsApp the PCA advisor behind it. */
+export async function getConversation(channel: TriageChannel, ref: string): Promise<ConversationContext> {
   if (channel === "wa_business") {
     const r = await server(`/internal/api/wa-triage/conversations/${ref}/context`, "GET");
     const msgs = r.data?.data?.messages || [];
-    return msgs.map((m: any) => ({ direction: m.direction, text: m.body ?? (m.template_name ? `[template ${m.template_name}]` : `[${m.type}]`) }));
+    const o = r.data?.data?.lead_owner;
+    return {
+      messages: msgs.map((m: any) => ({ direction: m.direction, text: m.body ?? (m.template_name ? `[template ${m.template_name}]` : `[${m.type}]`) })),
+      leadOwner: o && Number(o.det_id) > 0
+        ? { det_id: Number(o.det_id), name: o.name ?? null, booking_id: o.booking_id ? Number(o.booking_id) : null, has_thread: !!o.has_thread }
+        : null,
+    };
   }
   if (channel === "app_chat") {
     const r = await hp(`/internal/chat-triage/threads/${ref}/context`, "GET");
     const msgs = r.data?.messages || [];
-    return msgs.map((m: any) => ({ direction: m.direction === "inbound" ? "in" : "out", text: m.body ?? "" }));
+    return { messages: msgs.map((m: any) => ({ direction: m.direction === "inbound" ? "in" : "out", text: m.body ?? "" })), leadOwner: null };
   }
-  return [];
+  return { messages: [], leadOwner: null };
+}
+
+/** Recent messages of the conversation, oldest first: [{direction:'in'|'out', text}] */
+export async function getContext(channel: TriageChannel, ref: string): Promise<{ direction: string; text: string }[]> {
+  return (await getConversation(channel, ref)).messages;
+}
+
+/**
+ * A PCA lead's hand-off → a reply in the lead's Slack booking thread (server lead-note, posted by the
+ * leads bot). false when it could not go (no thread, Slack refused, server down): post it elsewhere.
+ */
+export async function postLeadNote(ref: string, text: string): Promise<boolean> {
+  const r = await server(`/internal/api/wa-triage/conversations/${ref}/lead-note`, "POST", { text: text.slice(0, 3000) });
+  if (!r.ok) logger.error(`[triage backends] lead note for #${ref} not posted: ${r.status} ${r.data?.code || ""}`);
+  return r.ok;
 }
 
 export async function lookupFacts(audience: "client" | "caregiver", topic: string, id: number) {

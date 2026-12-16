@@ -35,6 +35,7 @@ export const TRIAGE_TOPICS = [
   "duty_booking",
   "documents_info",
   "training_status",
+  "profile_status",
   // rest
   "app_support",
   "other",
@@ -75,7 +76,7 @@ const CLIENT_TOPICS: ReadonlySet<TriageTopic> = new Set([
 ]);
 
 /** Topics that need a known caregiver. */
-const CAREGIVER_TOPICS: ReadonlySet<TriageTopic> = new Set([
+export const CAREGIVER_TOPICS: ReadonlySet<TriageTopic> = new Set([
   "salary_payment",
   "payment_breakup",
   "advance_request",
@@ -83,7 +84,21 @@ const CAREGIVER_TOPICS: ReadonlySet<TriageTopic> = new Set([
   "duty_booking",
   "documents_info",
   "training_status",
+  "profile_status",
 ]);
+
+/**
+ * Client topics a caregiver may also ask, answered from the caregiver's own records (hp-backend):
+ * "who is my Care Manager?" gives a caregiver the CM of the duty they are on (2026-12-16).
+ */
+const CAREGIVER_TOO: ReadonlySet<TriageTopic> = new Set(["cm_contact"]);
+
+/** Whose records answer this topic for this sender: hp-backend (caregiver) or the server (client). */
+export function lookupAudience(topic: string, senderType: SenderType): "caregiver" | "client" {
+  if (CAREGIVER_TOPICS.has(topic as TriageTopic)) return "caregiver";
+  if (CAREGIVER_TOO.has(topic as TriageTopic) && senderType === "caregiver") return "caregiver";
+  return "client";
+}
 
 export const MIN_AUTO_CONFIDENCE = 0.7;
 export const ACK_COOLDOWN_MS = 4 * 60 * 60 * 1000;
@@ -101,6 +116,8 @@ const CLOSING_WORDS = [
   "thanks sir", "thanks madam", "thanks mam", "ji", "haan", "ha", "han", "hmm", "hm", "accha",
   "acha", "achha", "theek hai", "thik hai", "theek h", "thik h", "dhanyavad", "dhanyawad",
   "shukriya", "bahut dhanyavad", "sari", "sare", "alage", "dhanyavadalu", "thanks ji", "ok ji thanks",
+  "no problem", "no prob", "np", "no issue", "no issues", "ok no problem", "okay no problem", "its ok", "it's ok",
+  "it is ok", "thats ok", "that's ok", "thats fine", "that's fine", "koi baat nahi", "koi nahi",
   "ధన్యవాదాలు", "సరే", "ఓకే", "धन्यवाद", "ठीक है", "शुक्रिया", "ओके", "जी",
 ];
 const CLOSING_SET = new Set(CLOSING_WORDS);
@@ -127,6 +144,15 @@ function stripEmoji(text: string): string {
 }
 
 /**
+ * A tap on a template button ("Continue chat") or an interactive reply answers one of OUR automated
+ * messages, and that message's own flow replies (the PCA recap, report Yes/No). Triage leaves it alone:
+ * no reply, no hand-off, and the conversation stays open in the inbox for whoever sent the template.
+ */
+export function isTemplateButtonTap(mediaType?: string | null): boolean {
+  return mediaType === "button" || mediaType === "interactive";
+}
+
+/**
  * True for messages that only say thanks / ok / 👍 and need no reply.
  * A reaction is closing. A media message (photo, voice note, document) is not.
  */
@@ -143,6 +169,9 @@ export function isClosingMessage(text: string | null | undefined, mediaType?: st
   if (CLOSING_SET.has(words)) return true;
   // "ok 👍 thanks" / "ok thanks sir 🙏" → try every split at a space
   const parts = words.split(" ");
+  // a phrase with polite words around it: "no problem sir", "thats fine mam"
+  const core = parts.filter((p) => !POLITE_FILLER.has(p)).join(" ");
+  if (parts.length <= 6 && core && CLOSING_SET.has(core)) return true;
   if (
     parts.length <= 6 &&
     parts.some((p) => CLOSING_SET.has(p)) &&
@@ -160,6 +189,32 @@ export interface TopicConfig {
   sla_minutes: number;
   allowed_in_group: boolean;
   locked_human: boolean;
+  /** Ops' one-line notice for this topic ("November payments will be credited by 18 Dec"). */
+  notice?: string | null;
+  /** The notice stops being used at this time; null = until ops clear it. */
+  notice_until?: Date | null;
+}
+
+/**
+ * The topic's notice while it is live, else null. Ops write it in the topic config table, so it is
+ * trusted text: Madhavi may quote it word for word, dates included (the digit guard is for model text).
+ */
+export function activeNotice(cfg: Pick<TopicConfig, "notice" | "notice_until"> | null | undefined, now: Date): string | null {
+  const text = String(cfg?.notice ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  const until = cfg?.notice_until ? new Date(cfg.notice_until) : null;
+  if (until && Number.isFinite(until.getTime()) && until.getTime() <= now.getTime()) return null;
+  return text.slice(0, 500);
+}
+
+/** Every live notice, for the classifier: [{ topic, text }]. */
+export function activeNotices(config: Map<string, TopicConfig>, now: Date): { topic: string; text: string }[] {
+  const out: { topic: string; text: string }[] = [];
+  for (const [topic, cfg] of config) {
+    const text = activeNotice(cfg, now);
+    if (text) out.push({ topic, text });
+  }
+  return out;
 }
 
 export interface Classification {
@@ -241,7 +296,8 @@ export function decideRoute(input: RouteInput): RouteDecision {
       return human(`topic ${c.topic} not answered in groups`);
   }
 
-  if (CLIENT_TOPICS.has(c.topic) && !["client", "patient"].includes(senderType))
+  const caregiverAsksToo = CAREGIVER_TOO.has(c.topic) && senderType === "caregiver";
+  if (CLIENT_TOPICS.has(c.topic) && !["client", "patient"].includes(senderType) && !caregiverAsksToo)
     return human(`client topic but sender is ${senderType}`);
   if (CAREGIVER_TOPICS.has(c.topic) && senderType !== "caregiver")
     return human(`caregiver topic but sender is ${senderType}`);
@@ -285,8 +341,20 @@ export function safeHandoffReply(text: string | null | undefined): string | null
   const withoutOpening = t.replace(/\b9\s?(?:am|a\.m\.)/gi, "");
   if (/[\p{Nd}₹$]/u.test(withoutOpening)) return null;
   if (/https?:|www\.|@/i.test(t)) return null;
+  if (MADHAVI_PROMISE.test(t)) return null;
   return t;
 }
+
+/** Madhavi cannot check, follow up or change how future replies come: only the team can (prod 2026-12-15/16:
+ *  "I'm picking this up personally now", "I'm checking the best possible quote", "we will reply in English
+ *  from now on"). Such a reply falls back to the fixed acknowledgement. */
+const MADHAVI_PROMISE = new RegExp(
+  "\\b(?:i['’]?m|i am|i['’]?ll|i will|i shall)\\s+(?:personally\\s+|now\\s+|also\\s+)?" +
+  "(?:check|checking|look|looking|pick|picking|follow|following|get|getting|share|sharing|update|updating|" +
+  "find|finding|arrange|arranging|confirm|confirming|send|sending|take|taking|handle|handling|work|working)\\b" +
+  "|\\bpersonally\\b|\\bfrom now on\\b|\\bgoing forward\\b",
+  "i",
+);
 
 /**
  * Refuse politely instead of handing off: the model says the message asks for information this sender may
@@ -334,6 +402,8 @@ const URGENT_ACK_TEXT: Record<string, string> = {
 
 function langKey(language?: string): string {
   const l = (language || "en").toLowerCase();
+  // "te-latn" etc.: the person types in English letters, so the fixed lines go in English, not Telugu script.
+  if (l.endsWith("-latn") && l !== "hi-latn") return "en";
   if (l.startsWith("te")) return "te";
   if (l.includes("hinglish") || l === "hi-latn") return "hinglish";
   if (l.startsWith("hi")) return "hi";
@@ -346,6 +416,91 @@ export function ackText(language: string | undefined, now: Date, urgent = false)
   if (urgent) return URGENT_ACK_TEXT[key];
   // Emergencies are alerted round the clock; others wait for office hours.
   return isAfterHours(now) ? ACK_TEXT[key].night : ACK_TEXT[key].day;
+}
+
+/** The fixed acknowledgement with the topic's live notice under it (ops' words, quoted as written). */
+export function withNotice(text: string, notice: string | null): string {
+  return notice ? `${text}\n\n${notice}` : text;
+}
+
+// ─── 3b. still waiting: the nudge (2026-12-16) ──────────────────────────────
+// Within the 4 h cooldown a second message on the same topic got no reply at all, so people wrote
+// "Enti malli reply ledu" and gave up. Now Madhavi says once more that the team has it, and the
+// hand-off is chased sooner (NUDGE_SLA_MINUTES): "marked urgent" is what the code really does.
+
+/** Nudge when Madhavi's last message is this old… */
+export const NUDGE_AFTER_MS = 60 * 60 * 1000;
+/** …or when this many messages came in since it… */
+export const NUDGE_AFTER_MESSAGES = 3;
+/** …but never sooner than this after her last message. */
+export const NUDGE_MIN_GAP_MS = 15 * 60 * 1000;
+/** A nudged hand-off is due this soon, so the deadline chaser reminds the team quickly. */
+export const NUDGE_SLA_MINUTES = 30;
+
+const isMadhavi = (sender: string | null) => !!sender && /^madhavi\b/i.test(sender.trim());
+
+/**
+ * What the chat shows since Madhavi last wrote: how many messages came in, and whether a person from
+ * the team replied after her. Messages are oldest first, as getChatState gives them. If her last message
+ * has scrolled out of the window, every message in the window counts.
+ */
+export function waitingSince(chat: ChatState): { incoming: number; staffReplied: boolean } {
+  let from = -1;
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    const m = chat.messages[i];
+    if (m.direction === "out" && isMadhavi(m.sender)) { from = i; break; }
+  }
+  const after = chat.messages.slice(from + 1);
+  return {
+    incoming: after.filter((m) => m.direction === "in").length,
+    staffReplied: after.some((m) => m.direction === "out" && isStaff(m.sender)),
+  };
+}
+
+/**
+ * Send the "still with our team" nudge? Only when the usual acknowledgement was held back by the
+ * cooldown, Madhavi has written in this chat before, nobody from the team replied since, and the
+ * person has waited an hour or written 3 times since (never within 15 minutes of her last message).
+ */
+export function shouldNudge(x: {
+  lastMadhaviAt: Date | null | undefined; now: Date; incoming: number; staffReplied: boolean; open: boolean;
+}): boolean {
+  if (!x.open || x.staffReplied || !x.lastMadhaviAt) return false;
+  const waited = x.now.getTime() - new Date(x.lastMadhaviAt).getTime();
+  if (waited < NUDGE_MIN_GAP_MS) return false;
+  return waited >= NUDGE_AFTER_MS || x.incoming >= NUDGE_AFTER_MESSAGES;
+}
+
+const NUDGE_TEXT: Record<string, { day: string; night: string }> = {
+  en: {
+    day: "Sorry for the wait. Your messages are with our team and we have marked them urgent. Someone will reply here as soon as possible.",
+    night: "Sorry for the wait. Your messages are with our team and we have marked them urgent. Our team will reply here after 9 am.",
+  },
+  hi: {
+    day: "इंतज़ार के लिए क्षमा करें। आपके संदेश हमारी टीम के पास हैं और हमने उन्हें ज़रूरी चिह्नित कर दिया है। जल्द से जल्द कोई यहाँ जवाब देगा।",
+    night: "इंतज़ार के लिए क्षमा करें। आपके संदेश हमारी टीम के पास हैं और हमने उन्हें ज़रूरी चिह्नित कर दिया है। हमारी टीम सुबह 9 बजे के बाद यहाँ जवाब देगी।",
+  },
+  hinglish: {
+    day: "Intezaar ke liye maafi. Aapke messages hamari team ke paas hain aur humne unhe urgent mark kar diya hai. Jald se jald koi yahan jawab dega.",
+    night: "Intezaar ke liye maafi. Aapke messages hamari team ke paas hain aur humne unhe urgent mark kar diya hai. Hamari team subah 9 baje ke baad yahan jawab degi.",
+  },
+  te: {
+    day: "వేచి ఉంచినందుకు క్షమించండి. మీ సందేశాలు మా బృందానికి చేరాయి, వాటిని అత్యవసరంగా గుర్తించాము. వీలైనంత త్వరగా ఇక్కడ సమాధానం ఇస్తారు.",
+    night: "వేచి ఉంచినందుకు క్షమించండి. మీ సందేశాలు మా బృందానికి చేరాయి, వాటిని అత్యవసరంగా గుర్తించాము. ఉదయం 9 గంటల తర్వాత మా బృందం ఇక్కడ సమాధానం ఇస్తుంది.",
+  },
+};
+
+/** The nudge in the person's language (fixed text: it promises only what the code does). */
+export function nudgeText(language: string | undefined, now: Date): string {
+  const key = langKey(language);
+  return isAfterHours(now) ? NUDGE_TEXT[key].night : NUDGE_TEXT[key].day;
+}
+
+/** "1h 25m" / "40m": how long the person has waited since Madhavi's last message, for Slack. */
+export function waitedFor(since: Date, now: Date): string {
+  const mins = Math.max(0, Math.round((now.getTime() - new Date(since).getTime()) / 60_000));
+  const h = Math.floor(mins / 60);
+  return h ? `${h}h ${mins % 60}m` : `${mins}m`;
 }
 
 /** When the hand-off must be answered by: SLA counted from the next office opening. */
@@ -463,6 +618,50 @@ export function buildCapabilities(rows: TopicSetting[], live: boolean): Capabili
 export function handoffPurpose(topic: string | null, urgent: boolean): "triage" | "triage_urgent" | "leads" {
   if (urgent) return "triage_urgent";
   return topic === "new_enquiry" ? "leads" : "triage";
+}
+
+// ─── 4d. PCA leads: the advisor owns the chat (2026-12-16) ──────────────────
+
+/** The PCA advisor whose WhatsApp follow-up this chat answers (server getContext lead_owner). */
+export interface LeadOwner {
+  det_id: number;
+  name: string | null;
+  booking_id: number | null;
+  has_thread: boolean;
+}
+
+/**
+ * Does the advisor own this hand-off? A WhatsApp chat an advisor followed up in (the "Continue chat"
+ * template or a message from PCA My Dashboard), from someone who is not a caregiver or staff and has
+ * no Care Manager: a lead, not a client. Before this the hand-off had no owner and went to the general
+ * channel, away from the advisor working the lead.
+ */
+export function leadOwnerApplies(x: {
+  channel: TriageChannel; senderType: SenderType; hasCm: boolean; leadOwner: LeadOwner | null | undefined;
+}): boolean {
+  return x.channel === "wa_business" && !!x.leadOwner?.det_id && !x.hasCm
+    && x.senderType !== "caregiver" && x.senderType !== "staff";
+}
+
+/** owner_name for an advisor: "Sree (advisor)". */
+export const advisorOwnerName = (o: LeadOwner) => `${o.name || `employee ${o.det_id}`} (advisor)`;
+
+/**
+ * The reply posted in the lead's booking thread in the branch leads channel, where the advisor's own
+ * calls post. Says what came in and what Madhavi sent, and that the advisor replies in the inbox.
+ */
+export function leadNoteText(x: {
+  conversationRef: string; topic: string; severity: string; message: string; summary?: string | null;
+  madhaviSaid?: string | null; owner: LeadOwner; answered: boolean;
+}): string {
+  return [
+    `${x.answered ? ":wave:" : ":speech_balloon:"} *Madhavi: the lead wrote on WhatsApp* · conversation #${x.conversationRef}`,
+    `*Topic:* ${x.topic.replace(/_/g, " ")} (${x.severity})`,
+    `*Message:* ${x.message.slice(0, 600)}`,
+    x.summary ? `*Summary:* ${x.summary}` : null,
+    x.madhaviSaid ? `*Madhavi ${x.answered ? "answered" : "replied"}:* ${x.madhaviSaid.slice(0, 600)}` : null,
+    `_${x.owner.name || "Advisor"}: ${x.answered ? "please follow up" : "please reply"} in the WhatsApp inbox._`,
+  ].filter(Boolean).join("\n");
 }
 
 // ─── 5. deadline chaser ─────────────────────────────────────────────────────

@@ -44,7 +44,7 @@ topic:
 - payment_status: did you receive my payment
 - receipt_request: send me the receipt
 - booking_status: status of a booking or service request
-- cm_contact: who is my Care Manager / their number
+- cm_contact: who is my Care Manager / their number (a client, or a caregiver asking for the CM of their current duty)
 - plan_details: service hours, shift timings, which service is booked
 - new_enquiry: someone asking about our services, availability or how to start (not an existing customer question). A general question (what we offer, what a caregiver does, how it works) is AUTO_ANSWER, answered from our FAQ; wanting a booking, a price or a call back is HUMAN.
 - salary_payment: caregiver asking whether / when their payment for work done (they often call it "salary") was paid, and how much
@@ -52,8 +52,9 @@ topic:
 - advance_request: caregiver asking about an advance already requested (a NEW advance request is still this topic, but route HUMAN)
 - leave_request: caregiver asking about their own leave status (a NEW leave request: route HUMAN)
 - duty_booking: caregiver asking about their duty / placement / next booking
-- documents_info: offer letter, ID card, certificates
+- documents_info: caregiver wants a copy of a document from us: offer letter, ID card, certificates
 - training_status: CareVidya training / OJT status
+- profile_status: caregiver asking where their joining stands: is my profile approved, background verification or interview status, which of their uploaded documents are verified, pending or rejected, whether their bank account is verified
 - app_support: app not working, login problems
 - other: anything else
 
@@ -61,11 +62,13 @@ severity: low (routine), medium (needs attention today), high (urgent problem), 
 
 route (your suggestion; code rules decide):
 - CLOSE: the message only says thanks / ok / noted / an emoji and needs no reply
-- AUTO_ANSWER: a routine question that can be answered by looking up the person's own records, or a general new_enquiry question answered from our FAQ
+- AUTO_ANSWER: a routine question that can be answered by looking up the person's own records, or a general new_enquiry question answered from our FAQ, or a question one of the TEAM NOTICES answers
 - HUMAN: needs judgement, an action, a decision, a new request, or anything you are unsure about
 
 confidence: 0 to 1, how sure you are about topic and route.
-language: the language to reply in — "en", "hi" (Devanagari Hindi), "hinglish" (Hindi in Latin script), "te" (Telugu), or another ISO code.
+language: the language to reply in — "en", "hi" (Devanagari Hindi), "hinglish" (Hindi in Latin script), "te" (Telugu script), or another ISO code.
+- Match the SCRIPT the person typed in: Telugu, Tamil or Kannada typed in English letters gets the code plus "-Latn" ("te-Latn") and is answered in English letters, never in Telugu/Tamil/Kannada script.
+- If the person asked earlier in this chat for a language ("English please", "English version"), use that language.
 summary: one line in English for the support team.
 
 service_request: what the latest message clearly asks us to DO about the service, now:
@@ -85,6 +88,7 @@ handoff_reply: what Madhavi sends if a person takes this message over. Always wr
 - Show you understood what they asked, in a few plain words (do not repeat their whole message).
 - Say who will help: "your Care Manager" for a client's own service, "our team" otherwise. When OFFICE is closed, say they will hear back after 9 am.
 - Never include amounts, dates, times (other than "after 9 am"), numbers, phone numbers, links, other people's names, or promises about the outcome (refund, discount, replacement, approval, availability).
+- Never say that you yourself will check, look into, follow up, share or get back ("I'm checking", "I'll update you", "personally"): you cannot act, only the team can. Never promise anything about future replies (language, speed).
 - When restricted is true, say kindly instead that this is confidential or internal information you cannot share, and offer help with their own care service, bookings or payments. Do not say anyone will get back about it.`;
 
 export async function classifyMessage(args: {
@@ -93,7 +97,10 @@ export async function classifyMessage(args: {
   senderName: string | null;
   context: { direction: string; text: string }[];
   text: string;
+  /** Ops' live notices by topic (topic config), e.g. when this month's payments go out. */
+  notices?: { topic: string; text: string }[];
 }): Promise<{ classification: Classification & { summary: string }; usage: Usage } | null> {
+  const notices = (args.notices || []).map((n) => `- ${n.topic}: ${n.text.slice(0, 500)}`).join("\n");
   const transcript = args.context
     .slice(-10)
     .map((m) => `${m.direction === "in" ? "THEM" : "US"}: ${String(m.text || "").slice(0, 500)}`)
@@ -109,7 +116,10 @@ export async function classifyMessage(args: {
         content: `CHANNEL: ${args.channel}
 SENDER: ${args.senderType}${args.senderName ? ` (${args.senderName})` : ""}
 OFFICE: ${isAfterHours(new Date()) ? "closed now (the team replies from 9 am)" : "open now"}
-
+${notices ? `
+TEAM NOTICES (current announcements from our team, by topic):
+${notices}
+` : ""}
 EARLIER MESSAGES (oldest first):
 ${transcript || "(none)"}
 
@@ -137,6 +147,9 @@ Write a short, warm reply (at most 4 short sentences; a payment breakup may use 
 - Never invent or estimate anything that is not in FACTS: no dates, amounts, names, phone numbers or promises.
 - If FACTS do not answer the question, set can_answer=false (a person will reply instead).
 - Do not give medical advice. Do not discuss prices, discounts or refunds.
+- FACTS may be { records, team_notice }: team_notice is a current announcement from our team about this topic. When it answers the question, use it, keeping its dates and amounts exactly as written; it is newer than the records (for example a payment not in the records yet). Never add to it or promise more than it says.
+- Profile status (FACTS from profile_status): say the stage and its next step in plain words; name any rejected document with its reason and ask them to upload it again in the app; mention documents waiting for a check and the bank account only if they asked or something is missing. Never guess how long a step takes.
+- Care Manager for a caregiver (FACTS from cm_contact with for_booking): give the CM's name and phone for their current duty.
 - New enquiry (FACTS are our FAQ): answer only what an FAQ entry says; never confirm availability in a city, a start date or a caregiver. End with one short line that our team will contact them: the only promise you may make, because every enquiry is passed to our team.
 - Dates as "5 Dec". Amounts as "₹15,680".
 - Reply in the requested language and script.

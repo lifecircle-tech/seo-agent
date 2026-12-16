@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS life_digital_triage_topic_config (
     allowed_in_group    BOOLEAN         NOT NULL DEFAULT FALSE,
     locked_human        BOOLEAN         NOT NULL DEFAULT FALSE, -- human-only by policy; code ignores mode
     note                VARCHAR(255)    NULL,
+    notice              VARCHAR(500)    NULL, -- ops' one line Madhavi quotes as written (20261216-triage-topic-notice.sql)
+    notice_until        DATETIME        NULL, -- IST; stop quoting it then. NULL = until cleared
     updated_by          VARCHAR(150)    NULL,
     updated_at          DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (topic)
@@ -72,7 +74,7 @@ INSERT IGNORE INTO life_digital_triage_topic_config
 ('payment_status',     'client',    'auto',  240,  FALSE, FALSE, '1:1 only'),
 ('receipt_request',    'client',    'auto',  240,  FALSE, FALSE, '1:1 only'),
 ('booking_status',     'client',    'auto',  240,  FALSE, FALSE, NULL),
-('cm_contact',         'client',    'auto',  240,  TRUE,  FALSE, NULL),
+('cm_contact',         'any',       'auto',  240,  TRUE,  FALSE, 'Clients: their CM. Caregivers: CM of their current duty'),
 ('plan_details',       'client',    'auto',  240,  FALSE, FALSE, NULL),
 ('new_enquiry',        'any',       'auto',   60,  FALSE, FALSE, 'Answer from FAQ + lead to sales'),
 -- caregiver routine
@@ -83,6 +85,7 @@ INSERT IGNORE INTO life_digital_triage_topic_config
 ('duty_booking',       'caregiver', 'auto',  240,  FALSE, FALSE, NULL),
 ('documents_info',     'caregiver', 'human', 480,  FALSE, FALSE, 'No hp-backend lookup yet: set to auto once chatTriage.lookup answers it'),
 ('training_status',    'caregiver', 'human', 480,  FALSE, FALSE, 'No hp-backend lookup yet: set to auto once chatTriage.lookup answers it'),
+('profile_status',     'caregiver', 'auto',  240,  FALSE, FALSE, 'Joining stage, documents, bank account. Rejected / ended profiles go to a person'),
 -- everything else goes to staff
 ('app_support',        'any',       'human', 480,  FALSE, FALSE, NULL),
 ('other',              'any',       'human', 480,  FALSE, FALSE, NULL);

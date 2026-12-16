@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   isClosingMessage,
+  isTemplateButtonTap,
   decideRoute,
   isAfterHours,
   shouldAck,
@@ -21,6 +22,19 @@ import {
   shouldRaiseTicket,
   ticketSlackLine,
   buildCapabilities,
+  lookupAudience,
+  activeNotice,
+  activeNotices,
+  withNotice,
+  waitingSince,
+  shouldNudge,
+  nudgeText,
+  waitedFor,
+  leadOwnerApplies,
+  advisorOwnerName,
+  leadNoteText,
+  NUDGE_SLA_MINUTES,
+  type LeadOwner,
   type ChatState,
   type OverdueItem,
   type Classification,
@@ -343,4 +357,147 @@ test("buildCapabilities: answers only for auto, unlocked, not human-only; off to
     ["invoice_balance", true], ["payment_breakup", false], ["complaint", false], ["money_dispute", false], ["cm_contact", false],
   ]);
   assert.equal(buildCapabilities([], false).live, false);
+});
+
+// ─── fixes from reading the prod chats of 15–16 Dec 2026 ─────────────────────
+
+test("template button taps are left to their own flow (PCA 'Continue chat')", () => {
+  assert.equal(isTemplateButtonTap("button"), true);
+  assert.equal(isTemplateButtonTap("interactive"), true);
+  assert.equal(isTemplateButtonTap("text"), false);
+  assert.equal(isTemplateButtonTap(null), false);
+  assert.equal(isTemplateButtonTap("image"), false);
+});
+
+test("'no problem' replies close quietly; a question never does", () => {
+  for (const m of ["Okay no problem", "No problem", "ok no problem 🙏", "It's ok", "thats fine sir", "Koi baat nahi"]) {
+    assert.equal(isClosingMessage(m), true, m);
+  }
+  assert.equal(isClosingMessage("no problem, but when will the refund come?"), false);
+});
+
+test("hand-off replies where Madhavi promises to act herself fall back to the fixed line", () => {
+  for (const r of [
+    "Hi Sushil, sorry for the back and forth, I'm picking this up personally now. I'll check your caregiver profile status and get back to you here shortly.",
+    "Hi Satish, thank you! I'm checking the best possible quote for long-term care, and our team will get back to you shortly.",
+    "Hi Kumkum, sure, we will reply in English from now on. Please tell us how our team can help you today.",
+    "Hi Sushil, sorry for the wait. I'm checking your caregiver profile status with our team right now and will update you here as soon as I have it.",
+  ]) assert.equal(safeHandoffReply(r), null, r);
+  for (const r of [
+    "Hi Kumkum, thanks for asking about your payment status. Our team is checking it and will update you shortly.",
+    "Hi Sushil, I understand you'd like to know when you have taken leave. Our team will check your leave records and share them with you here shortly.",
+    "Hi Silpi, samajh sakte hain aap apne payment ka intezaar kar rahi hain. Hamari team ise check karke jaldi aapko update degi.",
+  ]) assert.equal(safeHandoffReply(r), r.replace(/\s+/g, " "), r);
+});
+
+test("Telugu typed in English letters gets the English fixed line, not Telugu script", () => {
+  const day = new Date("2026-12-16T06:00:00Z"); // 11:30 IST, office open
+  assert.equal(ackText("te-Latn", day), "Thanks for your message. Our team will get back to you shortly.");
+  assert.notEqual(ackText("te", day), ackText("en", day));
+  assert.equal(ackText("hi-Latn", day), ackText("hinglish", day));
+});
+
+// ─── bigger fixes from the 16 Dec chat review ───────────────────────────────
+
+test("team notice: used while live, quoted as written; expired or empty → none", () => {
+  const now = new Date("2026-12-16T06:00:00Z");
+  const notice = "November payments will be credited by 18 Dec.";
+  assert.equal(activeNotice({ notice, notice_until: null }, now), notice);
+  assert.equal(activeNotice({ notice: `  ${notice}\n`, notice_until: new Date("2026-12-18T18:30:00Z") }, now), notice);
+  assert.equal(activeNotice({ notice, notice_until: new Date("2026-12-16T05:59:00Z") }, now), null);
+  assert.equal(activeNotice({ notice: "   ", notice_until: null }, now), null);
+  assert.equal(activeNotice(null, now), null);
+  const map = new Map<string, TopicConfig>([
+    ["salary_payment", cfg("salary_payment", { notice })],
+    ["leave_request", cfg("leave_request")],
+  ]);
+  assert.deepEqual(activeNotices(map, now), [{ topic: "salary_payment", text: notice }]);
+  assert.equal(withNotice("Thanks.", notice), `Thanks.\n\n${notice}`);
+  assert.equal(withNotice("Thanks.", null), "Thanks.");
+});
+
+test("caregiver asks who their Care Manager is → answered from the caregiver's own records", () => {
+  assert.equal(lookupAudience("cm_contact", "caregiver"), "caregiver");
+  assert.equal(lookupAudience("cm_contact", "client"), "client");
+  assert.equal(lookupAudience("profile_status", "caregiver"), "caregiver");
+  assert.equal(lookupAudience("invoice_balance", "caregiver"), "client");
+  let d = decideRoute({ channel: "app_chat", senderType: "caregiver", classification: cls("cm_contact"), topicConfig: cfg("cm_contact") });
+  assert.equal(d.route, "AUTO_ANSWER");
+  // other client topics still refuse a caregiver, and an unknown number still gets a person
+  d = decideRoute({ channel: "app_chat", senderType: "caregiver", classification: cls("invoice_balance"), topicConfig: cfg("invoice_balance") });
+  assert.equal(d.route, "HUMAN");
+  d = decideRoute({ channel: "wa_business", senderType: "unknown", classification: cls("cm_contact"), topicConfig: cfg("cm_contact") });
+  assert.equal(d.route, "HUMAN");
+});
+
+test("profile status is a caregiver topic", () => {
+  let d = decideRoute({ channel: "app_chat", senderType: "caregiver", classification: cls("profile_status"), topicConfig: cfg("profile_status") });
+  assert.equal(d.route, "AUTO_ANSWER");
+  d = decideRoute({ channel: "wa_business", senderType: "client", classification: cls("profile_status"), topicConfig: cfg("profile_status") });
+  assert.deepEqual([d.route, d.reason], ["HUMAN", "caregiver topic but sender is client"]);
+});
+
+const msg = (id: number, direction: "in" | "out", sender: string | null, text = "x") => ({ id, direction, sender, text });
+
+test("waitingSince: messages in since Madhavi last wrote, and whether staff replied after her", () => {
+  const chat: ChatState = {
+    open: true,
+    messages: [
+      msg(1, "in", null), msg(2, "out", "Priya"), msg(3, "in", null), msg(4, "out", "Madhavi (ack)"),
+      msg(5, "in", null), msg(6, "out", "Automated"), msg(7, "in", null), msg(8, "in", null),
+    ],
+  };
+  assert.deepEqual(waitingSince(chat), { incoming: 3, staffReplied: false });
+  chat.messages.push(msg(9, "out", "Priya"));
+  assert.deepEqual(waitingSince(chat), { incoming: 3, staffReplied: true });
+  // Madhavi's message scrolled out of the window: every message in it counts
+  assert.deepEqual(waitingSince({ open: true, messages: [msg(1, "in", null), msg(2, "in", null)] }), { incoming: 2, staffReplied: false });
+});
+
+test("shouldNudge: an hour or 3 messages since Madhavi, never within 15 min, never once staff replied", () => {
+  const now = new Date("2026-12-16T08:00:00Z");
+  const ago = (m: number) => new Date(now.getTime() - m * 60_000);
+  const base = { now, incoming: 1, staffReplied: false, open: true };
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: ago(61) }), true);
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: ago(40) }), false);
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: ago(20), incoming: 3 }), true);
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: ago(10), incoming: 5 }), false);
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: ago(120), staffReplied: true }), false);
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: ago(120), open: false }), false);
+  assert.equal(shouldNudge({ ...base, lastMadhaviAt: null }), false);
+  assert.equal(NUDGE_SLA_MINUTES, 30);
+});
+
+test("nudge text: fixed per language, office-hours aware, no promise but 'marked urgent'", () => {
+  const day = new Date("2026-12-16T06:00:00Z"); // 11:30 IST
+  const night = new Date("2026-12-16T17:00:00Z"); // 22:30 IST
+  assert.match(nudgeText("en", day), /marked them urgent\. Someone will reply here as soon as possible\.$/);
+  assert.match(nudgeText("en", night), /after 9 am\.$/);
+  assert.equal(nudgeText("te-Latn", day), nudgeText("en", day));
+  assert.notEqual(nudgeText("te", day), nudgeText("en", day));
+  assert.match(nudgeText("hinglish", day), /urgent mark/);
+  assert.equal(waitedFor(new Date("2026-12-16T06:35:00Z"), new Date("2026-12-16T08:00:00Z")), "1h 25m");
+  assert.equal(waitedFor(new Date("2026-12-16T07:20:00Z"), new Date("2026-12-16T08:00:00Z")), "40m");
+});
+
+test("PCA lead: the advisor owns a WhatsApp hand-off from a lead with no CM", () => {
+  const owner: LeadOwner = { det_id: 512, name: "Sree", booking_id: 21621, has_thread: true };
+  const base = { channel: "wa_business" as const, hasCm: false, leadOwner: owner };
+  for (const senderType of ["unknown", "client", "patient", "ambiguous"] as const)
+    assert.equal(leadOwnerApplies({ ...base, senderType }), true, senderType);
+  assert.equal(leadOwnerApplies({ ...base, senderType: "caregiver" }), false);
+  assert.equal(leadOwnerApplies({ ...base, senderType: "staff" }), false);
+  assert.equal(leadOwnerApplies({ ...base, senderType: "client", hasCm: true }), false);
+  assert.equal(leadOwnerApplies({ ...base, senderType: "unknown", channel: "app_chat" }), false);
+  assert.equal(leadOwnerApplies({ ...base, senderType: "unknown", leadOwner: null }), false);
+  assert.equal(advisorOwnerName(owner), "Sree (advisor)");
+  assert.equal(advisorOwnerName({ ...owner, name: null }), "employee 512 (advisor)");
+  const note = leadNoteText({
+    conversationRef: "5226", topic: "new_enquiry", severity: "medium", message: "What is the price for 24 hours?",
+    summary: "Asks the 24 h price", madhaviSaid: "Hi Satish, our team will share the details.", owner, answered: false,
+  });
+  assert.match(note, /^:speech_balloon: \*Madhavi: the lead wrote on WhatsApp\* · conversation #5226/);
+  assert.match(note, /\*Topic:\* new enquiry \(medium\)/);
+  assert.match(note, /\*Madhavi replied:\* Hi Satish/);
+  assert.match(note, /_Sree: please reply in the WhatsApp inbox\._$/);
 });
