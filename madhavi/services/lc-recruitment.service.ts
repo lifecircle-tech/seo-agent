@@ -19,44 +19,186 @@ import {
   type RecruitmentCandidateRow,
   type RecruitmentEventRow,
   type RecruitmentLeadRow,
+  findLeadsToSync,
+  lockLeadById,
+  setLeadStatus,
+  releaseActiveCandidates,
+  placeCandidate,
+  getActiveCandidatesOfLead,
+  getRecentlyClosedOffers,
 } from "../models/lc-recruitment.model";
 import {
   getBookingSummariesByIds,
+  getBookingStatesByIds,
+  getInServiceCaregiversByBookingIds,
   type BookingSummary,
 } from "../models/lc-bookings.model";
+import {
+  AUTO_CLOSE_PREFIX,
+  bookingCloseOutcome,
+  isBookingRecruiting,
+} from "./lc-recruitment.rules";
 
 const toIso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
 
-// The job offers a caregiver has not finished answering, for the
-// WhatsApp agent's prompt. Never throws: the agent must still reply.
+// Offers that ended because the client did not go ahead stay in the agent's
+// context this long, so a caregiver who asks about one is told it is off.
+const CLOSED_OFFER_CONTEXT_DAYS = 14;
+
+// The job offers a caregiver has not finished answering, and recent ones
+// that were called off, for the WhatsApp agent's prompt. Never throws: the
+// agent must still reply.
 async function getRecruitmentPromptContext(hp_unique_id: number) {
   try {
-    const candidates = await getCandidatesByHpUniqueId(
-      hp_unique_id,
-      ACTIVE_STATUSES,
-    );
-    if (candidates.length === 0) return "";
+    const [candidates, closed] = await Promise.all([
+      getCandidatesByHpUniqueId(hp_unique_id, ACTIVE_STATUSES),
+      getRecentlyClosedOffers(hp_unique_id, CLOSED_OFFER_CONTEXT_DAYS),
+    ]);
+    if (candidates.length === 0 && closed.length === 0) return "";
 
-    const offers = candidates.map((c) => ({
-      booking_id: Number(c.booking_id),
-      status: c.status,
-      offered_at: toIso(c.contacted_at),
-      note: c.note,
-    }));
+    const parts: string[] = [];
 
-    return `JOB OFFERS SENT TO THIS PERSON (newest first):
+    if (candidates.length > 0) {
+      const offers = candidates.map((c) => ({
+        booking_id: Number(c.booking_id),
+        status: c.status,
+        offered_at: toIso(c.contacted_at),
+        note: c.note,
+      }));
+
+      parts.push(`JOB OFFERS SENT TO THIS PERSON (newest first):
 ${JSON.stringify(offers)}
 
 If the person's latest message answers one of these job offers, record the answer yourself with 'update_recruitment_status' (cg_id ${hp_unique_id} and that offer's booking_id); this is allowed even though you do not update other data:
-- interested in / agrees to take the job -> status 'on_hold'
+- interested in / agrees to take the job, also "yes, after <a date or an event>" -> status 'on_hold', with the date or condition in the note
 - declines or is not available -> status 'released', release_reason 'declined'
 Add a short note of what they said (conditions, expected pay, joining date).
-Record only a clear answer; if it is unclear, ask them. Never tell them they are selected: the care team decides that.
+Record only a clear answer. If it is unclear, ask ONE short question, once. Never ask the same question again in a later message: if they still have not answered clearly, reply only to what they wrote and leave the offer as it is; the care team will call.
+Never tell them they are selected: the care team decides that.
 Use 'get_booking_details' when they ask about the job. It shows the client's price and the pay ceiling: never tell the person either figure or the margin; the pay for them is the pay in the offer they received.
-`;
+When they ask where the job is, give only the client_area from 'get_booking_details' (locality, pincode, landmark). If it has none, say the care team will share the exact place. Never guess a place or a pincode, and never use another caregiver's or your own guess as the client's location.`);
+    }
+
+    if (closed.length > 0) {
+      const off = closed.map((c) => ({
+        booking_id: Number(c.booking_id),
+        called_off_at: toIso(c.status_changed_at),
+        their_last_answer: c.note,
+      }));
+
+      parts.push(`JOB OFFERS CALLED OFF (the client did not go ahead; this person was offered these earlier):
+${JSON.stringify(off)}
+
+If the person writes about one of these jobs (for example asks when to join), tell them kindly, once, that this job is no longer available because the client did not go ahead, and that you will message them when a suitable job comes. Do not record anything for it and do not post to Slack about it.`);
+    }
+
+    return parts.join("\n\n") + "\n";
   } catch (err) {
     logger.error("[getRecruitmentPromptContext]", err);
     return "";
+  }
+}
+
+// Keeps recruitment in step with the LC booking. A booking marked Lost,
+// cancelled or started by the team closes its recruitment and releases
+// everyone still waiting (booking 21327, Dec 2026: Lost on 2 Dec, yet two
+// caregivers stayed on hold for it for three weeks and could not be offered
+// other jobs). A lead this sync closed is reopened if the booking is worked
+// on again. DB only: nobody is messaged. Run by the scheduler. Never throws.
+async function syncRecruitmentWithBookings() {
+  try {
+    const leads = await findLeadsToSync(AUTO_CLOSE_PREFIX);
+    if (leads.length === 0) return { closed: 0, reopened: 0, released: 0 };
+
+    const states = new Map(
+      (await getBookingStatesByIds([...new Set(leads.map((l) => Number(l.booking_id)))])).map(
+        (b) => [b.booking_id, b],
+      ),
+    );
+    // Who the team put in service, for leads whose booking has started
+    const in_service = await getInServiceCaregiversByBookingIds(
+      leads
+        .filter((l) => {
+          const st = states.get(Number(l.booking_id));
+          return l.status === "open" && st && !isBookingRecruiting(st);
+        })
+        .map((l) => Number(l.booking_id)),
+    );
+
+    let closed = 0;
+    let reopened = 0;
+    let released = 0;
+    for (const lead of leads) {
+      const state = states.get(Number(lead.booking_id));
+      // A booking missing from the LC database is left alone
+      if (!state) continue;
+      const recruiting = isBookingRecruiting(state);
+
+      if (lead.status === "open" && !recruiting) {
+        const { close_reason, release_reason } = bookingCloseOutcome(state);
+        const working = in_service.get(Number(lead.booking_id)) ?? new Set<number>();
+        const n = await withTransaction(async (conn) => {
+          const locked = await lockLeadById(conn, Number(lead.id));
+          if (!locked || locked.status !== "open") return null;
+
+          // A caregiver Madhavi approached who is now in service on the
+          // booking is recorded as placed (booking 21587: Shobha), and
+          // the lead as filled; everyone else is released.
+          const placed = (await getActiveCandidatesOfLead(conn, Number(lead.id))).find((c) =>
+            working.has(Number(c.hp_unique_id)),
+          );
+          if (placed) {
+            await placeCandidate(conn, placed.id);
+            await insertEvents(conn, [
+              {
+                candidate_id: placed.id,
+                from_status: placed.status,
+                to_status: "placed",
+                reason: null,
+                note: `${AUTO_CLOSE_PREFIX}in service on the booking`,
+                source: "system",
+              },
+            ]);
+          }
+
+          const gone = await releaseActiveCandidates(conn, Number(lead.id), release_reason);
+          await insertEvents(
+            conn,
+            gone.map((c) => ({
+              candidate_id: c.id,
+              from_status: c.status,
+              to_status: "released" as const,
+              reason: release_reason,
+              note: close_reason,
+              source: "system" as const,
+            })),
+          );
+          await setLeadStatus(conn, Number(lead.id), placed ? "filled" : "closed", close_reason);
+          return gone.length;
+        });
+        if (n == null) continue;
+        closed++;
+        released += n;
+        logger.log(`[recruitment] booking ${lead.booking_id}: ${close_reason}; ${n} released`);
+      } else if (lead.status === "closed" && recruiting) {
+        const done = await withTransaction(async (conn) => {
+          const locked = await lockLeadById(conn, Number(lead.id));
+          if (!locked || locked.status !== "closed") return false;
+          if (!String(locked.close_reason ?? "").startsWith(AUTO_CLOSE_PREFIX)) return false;
+          await setLeadStatus(conn, Number(lead.id), "open", null);
+          return true;
+        });
+        if (done) {
+          reopened++;
+          logger.log(`[recruitment] booking ${lead.booking_id} is worked on again: recruitment reopened`);
+        }
+      }
+    }
+
+    return { closed, reopened, released };
+  } catch (err) {
+    logger.error("[syncRecruitmentWithBookings]", err);
+    return { closed: 0, reopened: 0, released: 0 };
   }
 }
 
@@ -355,6 +497,7 @@ async function getRecruitmentSummary({
 
 export {
   getRecruitmentPromptContext,
+  syncRecruitmentWithBookings,
   recordCaregiverReply,
   markOverdueNoResponse,
   isLeadStatus,

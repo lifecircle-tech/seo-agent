@@ -1,4 +1,5 @@
 import { getBookingDetailsModel } from "../models/lc_bookings.model";
+import { isBookingRecruiting } from "../../madhavi/services/lc-recruitment.rules";
 
 // Share of the client's price that may go to the caregiver (LifeCircle keeps
 // about 30%). Staff can change the ceiling for a lead in the Slack thread.
@@ -15,12 +16,17 @@ function getDutyTimings(start: string | null, end: string | null) {
   return { from, to };
 }
 
-// Client's locality and pincode; placeholders such as ",," and "000000"
-// are dropped. Never the full address.
-function getClientArea(locality: unknown, pincode: unknown) {
-  const area = typeof locality === "string" && /[a-z]/i.test(locality) ? locality.trim() : null;
+// Client's locality, pincode and the booking's landmark; placeholders such
+// as ",," and "000000" are dropped. Never the full address. Leads often
+// have no address yet, only the landmark the advisor typed ("Nilgiri
+// Garden, Navi Mumbai"); without it the agent guessed a pincode (21327).
+function getClientArea(locality: unknown, pincode: unknown, landmark: unknown = null) {
+  const text = (v: unknown) =>
+    typeof v === "string" && /[a-z]/i.test(v) ? v.trim().slice(0, 120) : null;
+  const area = text(locality);
   const pin = typeof pincode === "string" && /^[1-9]\d{5}$/.test(pincode) ? pincode : null;
-  return area || pin ? { locality: area, pincode: pin } : null;
+  const mark = text(landmark);
+  return area || pin || mark ? { locality: area, pincode: pin, landmark: mark } : null;
 }
 
 // Pay ceiling for the caregiver, from the client's daily price.
@@ -65,10 +71,20 @@ async function getBookingDetails(booking_id: number) {
           client_area: getClientArea(
             booking.client_locality,
             booking.client_pincode,
+            booking.client_landmark,
           ),
           special_care_requirements: booking.spl_care_requirements || null,
           other_conditions: booking.patient_conditions_others || null,
           booking_status: booking.booking_status,
+          // false once the booking is marked Lost, cancelled or started:
+          // the client no longer needs a caregiver from this search
+          still_looking_for_caregiver: isBookingRecruiting({
+            booking_id: Number(booking.id),
+            status_code: booking.booking_status_code ?? null,
+            status_name: booking.booking_status ?? null,
+            lead_potential:
+              booking.lead_potential == null ? null : Number(booking.lead_potential),
+          }),
           patient_details: booking.patient_details,
           enquired_caregiver: booking.enquired_caregiver,
         }

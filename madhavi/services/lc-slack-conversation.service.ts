@@ -250,9 +250,10 @@ async function getSlackPromptContext(hp_unique_id: number) {
     let prompt = `SLACK THREADS ABOUT THIS PERSON (care team requests and your reports, with every message posted in the thread since; "report" is what you sent, messages "from": "agent" are your own posts):
 ${JSON.stringify(threads)}
 
-If the person's latest message responds to one of these threads (for example a care team request you messaged them about), after replying on WhatsApp also post a short update to that thread with 'reply_in_slack_thread' (its thread_id): what the person said and what you replied.
-When your post marks the case RESOLVED, CLOSED or REOPENED, also pass that as 'case_status'.
-Do not post to Slack when the message is unrelated to these threads.
+Post to one of these threads with 'reply_in_slack_thread' (its thread_id) only when the person's latest message brings something the team must know: a new fact, or the case is RESOLVED, CLOSED or REOPENED (pass that as 'case_status'). One short post, then stop.
+Never post greetings, thanks, "ok", images, unclear replies, a repeat of what is already in the thread, or a question you answered yourself.
+In a "caregiver_search" thread (a booking's caregiver search) post only when you recorded a change in their job-offer status in this run (interested or declined); everything else stays on WhatsApp.
+Do not post to Slack when the message is unrelated to these threads; a new matter (for example a referral) is not posted in a booking's thread.
 `;
 
     if (pending.length > 0) {

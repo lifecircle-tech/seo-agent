@@ -13,6 +13,7 @@ import {
 } from "../services/agent.service";
 import { recordTenantAgentTokensUsage } from "../services/tenant-token-usage.service";
 import { linkWhatsappRecipientToSlackThread } from "../services/lc-slack-conversation.service";
+import { toSlackMrkdwn } from "../services/lc-recruitment.rules";
 
 const client = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -36,6 +37,7 @@ You work for LifeCircle and are replying in a Slack thread to LifeCircle employe
 - Use tools to get data; never guess or invent records.
 - If the tools cannot answer the request, say so briefly and what is missing.
 - Format for Slack mrkdwn (*bold*, bullet lists with •). No markdown tables or headings.
+- Your reply is posted in the thread exactly as written: start with the result. No preamble ("Here's the update for the thread"), no "---" lines.
 - Be concise.
 `;
 
@@ -434,7 +436,7 @@ export async function runSlackChannelAgent({
     logger.log("[slack agent] actions", { done, not_done: still_not_done });
 
     return (
-      (answer || "Sorry, I couldn't complete that request.") +
+      (toSlackMrkdwn(answer) || "Sorry, I couldn't complete that request.") +
       formatActionsFooter(done, still_not_done)
     );
   } finally {

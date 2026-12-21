@@ -449,6 +449,158 @@ async function getRecruitmentCounts({
   return { lead_rows, candidate_rows, placement };
 }
 
+// ---------------------------------------------------------------------------
+// Keeping recruitment in step with the LC booking (lc-recruitment.service
+// syncRecruitmentWithBookings)
+// ---------------------------------------------------------------------------
+
+export interface SyncLeadRow extends RowDataPacket {
+  id: number;
+  booking_id: number;
+  status: LeadStatus;
+  close_reason: string | null;
+}
+
+// Open leads, and leads this sync closed itself (close_reason starts with
+// `auto_close_prefix`), which are reopened if the booking is worked on again.
+async function findLeadsToSync(auto_close_prefix: string) {
+  const [rows] = await madhavi_pool.query<SyncLeadRow[]>(
+    `
+      SELECT id, booking_id, status, close_reason
+      FROM life_digital_recruitment_lead
+      WHERE status = 'open'
+         OR (status = 'closed' AND close_reason LIKE CONCAT(?, '%'));
+    `,
+    [auto_close_prefix],
+  );
+
+  return rows;
+}
+
+async function lockLeadById(conn: Connection, lead_id: number) {
+  const [rows] = await conn.query<SyncLeadRow[]>(
+    `
+      SELECT id, booking_id, status, close_reason
+      FROM life_digital_recruitment_lead
+      WHERE id = ?
+      FOR UPDATE;
+    `,
+    [lead_id],
+  );
+
+  return rows[0] ?? null;
+}
+
+async function setLeadStatus(
+  conn: Connection,
+  lead_id: number,
+  status: LeadStatus,
+  close_reason: string | null,
+) {
+  await conn.query<ResultSetHeader>(
+    `
+      UPDATE life_digital_recruitment_lead
+      SET status = ?,
+        close_reason = ?,
+        closed_at = IF(? = 'open', NULL, CURRENT_TIMESTAMP)
+      WHERE id = ?;
+    `,
+    [status, close_reason, status, lead_id],
+  );
+}
+
+// Releases every caregiver still in the running for a lead; returns who
+// was released and from which status.
+async function releaseActiveCandidates(
+  conn: Connection,
+  lead_id: number,
+  release_reason: string,
+) {
+  const [rows] = await conn.query<RecruitmentCandidate[]>(
+    `${CANDIDATE_SELECT}
+      WHERE c.lead_id = ? AND c.status IN (?)
+      FOR UPDATE;`,
+    [lead_id, ACTIVE_STATUSES],
+  );
+  if (rows.length === 0) return rows;
+
+  await conn.query<ResultSetHeader>(
+    `
+      UPDATE life_digital_recruitment_candidate
+      SET status = 'released',
+        release_reason = ?,
+        status_changed_at = CURRENT_TIMESTAMP
+      WHERE id IN (?);
+    `,
+    [release_reason, rows.map((r) => r.id)],
+  );
+
+  return rows;
+}
+
+// The caregiver the team placed on a started booking, among the ones
+// Madhavi approached for it.
+async function placeCandidate(conn: Connection, candidate_id: number) {
+  await conn.query<ResultSetHeader>(
+    `
+      UPDATE life_digital_recruitment_candidate
+      SET status = 'placed',
+        release_reason = NULL,
+        status_changed_at = CURRENT_TIMESTAMP
+      WHERE id = ?;
+    `,
+    [candidate_id],
+  );
+}
+
+async function getActiveCandidatesOfLead(conn: Connection, lead_id: number) {
+  const [rows] = await conn.query<RecruitmentCandidate[]>(
+    `${CANDIDATE_SELECT}
+      WHERE c.lead_id = ? AND c.status IN (?)
+      FOR UPDATE;`,
+    [lead_id, ACTIVE_STATUSES],
+  );
+
+  return rows;
+}
+
+export interface ClosedOfferRow extends RowDataPacket {
+  booking_id: number;
+  note: string | null;
+  status_changed_at: Date;
+}
+
+// Offers to a caregiver that ended because the client did not go ahead,
+// released within the last `days` days.
+async function getRecentlyClosedOffers(hp_unique_id: number, days: number) {
+  const [rows] = await madhavi_pool.query<ClosedOfferRow[]>(
+    `
+      SELECT l.booking_id, c.note, c.status_changed_at
+      FROM life_digital_recruitment_candidate c
+      JOIN life_digital_recruitment_lead l ON l.id = c.lead_id
+      WHERE c.hp_unique_id = ?
+        AND c.status = 'released'
+        AND c.release_reason = 'booking_closed'
+        AND c.status_changed_at >= CURRENT_TIMESTAMP - INTERVAL ? DAY
+      ORDER BY c.status_changed_at DESC
+      LIMIT 5;
+    `,
+    [hp_unique_id, days],
+  );
+
+  return rows;
+}
+
+export {
+  findLeadsToSync,
+  lockLeadById,
+  setLeadStatus,
+  releaseActiveCandidates,
+  placeCandidate,
+  getActiveCandidatesOfLead,
+  getRecentlyClosedOffers,
+};
+
 export {
   withTransaction,
   getCandidatesByHpUniqueId,

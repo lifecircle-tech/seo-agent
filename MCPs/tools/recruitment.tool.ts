@@ -239,7 +239,11 @@ export function registerRecruitment(server: McpServer) {
           .optional()
           .describe("What the caregiver said or why: conditions, expected pay, joining date"),
       },
-      outputSchema: z.object(resultSchema),
+      outputSchema: z.object({
+        ...resultSchema,
+        // false when the caregiver already had this status (only the note was saved)
+        changed: z.boolean().optional(),
+      }),
     },
     async ({ booking_id, cg_id, status, release_reason, note }) => {
       try {

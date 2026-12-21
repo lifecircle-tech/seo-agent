@@ -51,4 +51,65 @@ async function getBookingSummariesByIds(booking_ids: number[]) {
   return rows;
 }
 
-export { getBookingSummariesByIds };
+export interface BookingStateRow extends RowDataPacket {
+  booking_id: number;
+  status_code: string | null;
+  status_name: string | null;
+  lead_potential: number | null;
+}
+
+// Status code and lead potential of bookings, to tell whether the client
+// still needs a caregiver (lc-recruitment.rules isBookingRecruiting).
+async function getBookingStatesByIds(booking_ids: number[]) {
+  if (booking_ids.length === 0) return [];
+
+  const [rows] = await lc_pool.query<BookingStateRow[]>(
+    `
+      SELECT
+        nb.id AS booking_id,
+        nms.code AS status_code,
+        nms.webapp_display_name AS status_name,
+        nb.lead_potential
+      FROM n_bookings nb
+      LEFT JOIN n_master_status nms ON nms.id = nb.status
+      WHERE nb.id IN (?);
+    `,
+    [booking_ids],
+  );
+
+  return rows.map((r) => ({
+    booking_id: Number(r.booking_id),
+    status_code: r.status_code == null ? null : String(r.status_code),
+    status_name: r.status_name ?? null,
+    lead_potential: r.lead_potential == null ? null : Number(r.lead_potential),
+  }));
+}
+
+// Caregivers in service (n_booking_hp status 120) on bookings, by booking.
+async function getInServiceCaregiversByBookingIds(booking_ids: number[]) {
+  const by_booking = new Map<number, Set<number>>();
+  if (booking_ids.length === 0) return by_booking;
+
+  const [rows] = await lc_pool.query<RowDataPacket[]>(
+    `
+      SELECT h.bkng_id AS booking_id, h.hp_unique_id
+      FROM n_booking_hp h
+      JOIN n_master_status hs ON hs.id = h.status
+      WHERE h.bkng_id IN (?) AND hs.code = '120';
+    `,
+    [booking_ids],
+  );
+  for (const r of rows) {
+    const id = Number(r.booking_id);
+    if (!by_booking.has(id)) by_booking.set(id, new Set());
+    by_booking.get(id)!.add(Number(r.hp_unique_id));
+  }
+
+  return by_booking;
+}
+
+export {
+  getBookingSummariesByIds,
+  getBookingStatesByIds,
+  getInServiceCaregiversByBookingIds,
+};

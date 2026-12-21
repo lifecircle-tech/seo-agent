@@ -276,7 +276,7 @@ async function updateRecruitmentStatus({
   status: "on_hold" | "released";
   release_reason?: ReleaseReason;
   note?: string;
-}): Promise<Result> {
+}): Promise<Result<{ changed: boolean }>> {
   if (status === "released" && !release_reason) {
     return {
       status: "error",
@@ -284,7 +284,7 @@ async function updateRecruitmentStatus({
     };
   }
 
-  return withTransaction(async (conn): Promise<Result> => {
+  return withTransaction(async (conn): Promise<Result<{ changed: boolean }>> => {
     const lead = await lockLeadByBookingId(conn, booking_id, { create: false });
     const candidate =
       lead &&
@@ -301,6 +301,9 @@ async function updateRecruitmentStatus({
       return {
         status: "ok",
         message: `cg_id ${hp_unique_id} is already ${status} for booking ${booking_id}.`,
+        // Only the note changed: the madhavi orchestrator posts to the
+        // booking's Slack thread only on a real status change.
+        changed: false,
       };
     }
 
@@ -345,6 +348,7 @@ async function updateRecruitmentStatus({
     return {
       status: "ok",
       message: `cg_id ${hp_unique_id} is now ${status} for booking ${booking_id}.`,
+      changed: true,
     };
   });
 }

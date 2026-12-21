@@ -22,7 +22,10 @@ async function getBookingDetailsModel(booking_id: number) {
         nb.patient_conditions_others,
         ua.locality as client_locality,
         ua.pincode as client_pincode,
+        nb.landmark as client_landmark,
         nms.webapp_display_name as booking_status,
+        nms.code as booking_status_code,
+        nb.lead_potential,
         JSON_OBJECT(
             "patient_id", np.id,
             "name", np.first_name,

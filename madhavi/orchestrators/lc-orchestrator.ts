@@ -45,6 +45,8 @@ import {
 import type { AgentRunTrigger } from "../models/lc-agent-audit.model";
 import { isPhoneOptedOut } from "../services/lc-opt-out.service";
 import { getRecruitmentPromptContext } from "../services/lc-recruitment.service";
+import { decideThreadPost } from "../services/lc-recruitment.rules";
+import { getSlackConversationById } from "../models/lc-slack-conversation.model";
 
 const client = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -381,6 +383,11 @@ async function runLoop({
   });
   const audited_actions: AuditedAction[] = [];
   let run_chat_id = chat_id;
+  // A job-offer status really changed in this run (not just its note), and
+  // the Slack threads already posted to: a caregiver-search thread gets at
+  // most one post per run, and only after such a change.
+  let recruitment_status_changed = false;
+  const posted_threads = new Set<string>();
   const auditAction = (action: AuditedAction & { output: string }) => {
     audited_actions.push(action);
     recordAgentAction(run_id, action);
@@ -419,8 +426,51 @@ async function runLoop({
       }
 
       const toolResults: Anthropic.ToolResultBlockParam[] = [];
-      for (const toolCall of toolCalls) {
+      // Status updates run before thread posts asked for in the same turn,
+      // so a post can see the change. Results go back in the asked order.
+      const asked_order = new Map(toolCalls.map((t, i) => [t.id, i]));
+      const run_order = [...toolCalls].sort(
+        (a, b) =>
+          Number(a.name === "reply_in_slack_thread") -
+          Number(b.name === "reply_in_slack_thread"),
+      );
+      for (const toolCall of run_order) {
         logger.log(`🤖 Claude requested tool [${toolCall.name}]`);
+
+        if (toolCall.name === "reply_in_slack_thread") {
+          const thread_id = Number(
+            (toolCall.input as Record<string, unknown>)["thread_id"],
+          );
+          const conversation = Number.isFinite(thread_id)
+            ? await getSlackConversationById(thread_id).catch(() => null)
+            : null;
+          const thread_key = conversation
+            ? `${conversation.channel_id}:${conversation.thread_ts}`
+            : `id:${thread_id}`;
+          const decision = decideThreadPost({
+            purpose: conversation?.purpose,
+            status_changed_this_run: recruitment_status_changed,
+            already_posted_this_run: posted_threads.has(thread_key),
+          });
+          if (!decision.allow) {
+            logger.log(`[agent] thread post skipped (thread ${thread_id}): no status change`);
+            // Own action type: a held-back post is not a failed one
+            auditAction({
+              tool_name: toolCall.name,
+              action_type: "slack_post_skipped",
+              input: toolCall.input,
+              output: decision.reason,
+              is_error: false,
+            });
+            toolResults.push({
+              type: "tool_result",
+              tool_use_id: toolCall.id,
+              content: JSON.stringify({ status: "skipped", message: decision.reason }),
+            });
+            continue;
+          }
+          posted_threads.add(thread_key);
+        }
 
         if (document_tool_content_by_name.has(toolCall.name)) {
           auditAction({
@@ -484,6 +534,12 @@ async function runLoop({
             (result.structuredContent as Record<string, unknown> | undefined)
               ?.status === "error",
         });
+
+        if (toolCall.name === "update_recruitment_status" && !result.isError) {
+          const sc = result.structuredContent as Record<string, unknown> | undefined;
+          // `changed` is false when only the note was saved
+          if (sc?.status === "ok" && sc.changed !== false) recruitment_status_changed = true;
+        }
 
         if (WHATSAPP_SEND_TOOLS.has(toolCall.name) && !result.isError) {
           const structuredContent = result.structuredContent as
@@ -553,6 +609,11 @@ async function runLoop({
           content: toolOutputText,
         });
       }
+
+      toolResults.sort(
+        (a, b) =>
+          (asked_order.get(a.tool_use_id) ?? 0) - (asked_order.get(b.tool_use_id) ?? 0),
+      );
 
       logger.debug(
         "tools result ",

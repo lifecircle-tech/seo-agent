@@ -28,6 +28,7 @@ import { handleInboundOptOut } from "./services/lc-opt-out.service";
 import {
   markOverdueNoResponse,
   recordCaregiverReply,
+  syncRecruitmentWithBookings,
 } from "./services/lc-recruitment.service";
 import {
   getWeeklyFollowUpChats,
@@ -44,6 +45,17 @@ import { buildCapabilities } from "./services/triage.rules";
 // Debounce window: if more messages arrive for the same chat within this
 // window, they collapse into a single agent run after the last one.
 const AGENT_RUN_DEBOUNCE_MS = 4000;
+
+// Caregivers' WhatsApp messages wait longer. They type in short bursts
+// ("Batati hu" / "Aapko" / "Ok", 7-45 s apart): at 4 s each message got its
+// own run, WhatsApp reply and Slack post (booking 21327, 21 Dec 2026: 21
+// replies to one caregiver in a morning). 30 s merges a burst;
+// MADHAVI_REPLY_DEBOUNCE_MS overrides (1-120 s). Triage and Slack-reply
+// runs keep the 4 s window.
+const CAREGIVER_REPLY_DEBOUNCE_MS = (() => {
+  const ms = Number(process.env.MADHAVI_REPLY_DEBOUNCE_MS);
+  return Number.isFinite(ms) && ms >= 1000 && ms <= 120000 ? ms : 30000;
+})();
 
 type AgentRunner = (chat_id: string) => Promise<any>;
 
@@ -137,6 +149,7 @@ async function runFollowUps(
 function scheduleAgentRun(
   chat_id: string,
   agent: (chat_id: string) => Promise<any>,
+  debounce_ms = AGENT_RUN_DEBOUNCE_MS,
 ) {
   const state = getChatRunState(chat_id);
 
@@ -147,7 +160,7 @@ function scheduleAgentRun(
   state.timer = setTimeout(() => {
     state.timer = undefined;
     triggerAgentRun(chat_id, state, agent);
-  }, AGENT_RUN_DEBOUNCE_MS);
+  }, debounce_ms);
 }
 
 // Hourly during the day (9 AM - 4 PM IST): run the agent conversation for the
@@ -243,6 +256,23 @@ cron.schedule("*/15 9-17 * * *", () => markOverdueNoResponse(), {
   name: "Recruitment No Response",
   noOverlap: true,
 });
+
+// Every 15 minutes: recruitment for bookings marked Lost, cancelled or
+// started in LC is closed and its waiting caregivers released (DB only, no
+// messages); a lead closed this way reopens if the booking is worked on
+// again. CRON_ENABLED=false turns it off.
+if (process.env.CRON_ENABLED !== "false") {
+  cron.schedule(
+    "7,22,37,52 * * * *",
+    async () => {
+      const r = await syncRecruitmentWithBookings();
+      if (r.closed || r.reopened) {
+        logger.log(`Recruitment sync: ${r.closed} closed (${r.released} released), ${r.reopened} reopened`);
+      }
+    },
+    { timezone: "Asia/Kolkata", name: "Recruitment booking sync", noOverlap: true },
+  );
+}
 
 // Hourly at :05 IST: support-triage hand-offs past their deadline with no staff reply are listed in their Slack
 // channel (only emergencies outside office hours). Needs TRIAGE_ENABLED=true; CRON_ENABLED=false turns it off.
@@ -415,11 +445,15 @@ export async function madhavi_server(app: Express) {
 
           // Opt-out keywords and opted-out people are handled before any
           // agent runs.
-          scheduleAgentRun(chat_id, async (id) => {
-            if (await handleInboundOptOut({ chat_id: id, hp_unique_id, phone }))
-              return;
-            return multiAgentRouter(id);
-          });
+          scheduleAgentRun(
+            chat_id,
+            async (id) => {
+              if (await handleInboundOptOut({ chat_id: id, hp_unique_id, phone }))
+                return;
+              return multiAgentRouter(id);
+            },
+            CAREGIVER_REPLY_DEBOUNCE_MS,
+          );
         }
         // } else {
         // scheduleAgentRun(chat_id, tenantAgent);

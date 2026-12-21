@@ -588,7 +588,7 @@ export function registerBookings(server: McpServer) {
     {
       title: "Get Booking Details",
       description:
-        "Get booking details by booking id: patient (age, weight, languages, conditions), client, care manager, client's price per day (final rate), the caregiver pay ceiling worked out from it, start date, duty timings, client's locality and pincode, special care requirements, booking status, and the enquired service, caregiver gender, shift and city. At lead stage the end date is not known. Fields that were not entered are null",
+        "Get booking details by booking id: patient (age, weight, languages, conditions), client, care manager, client's price per day (final rate), the caregiver pay ceiling worked out from it, start date, duty timings, client's locality, pincode and landmark, special care requirements, booking status (and whether the client still needs a caregiver), and the enquired service, caregiver gender, shift and city. At lead stage the end date is not known. Fields that were not entered are null",
       inputSchema: {
         booking_id: z.number(),
       },
@@ -624,12 +624,21 @@ export function registerBookings(server: McpServer) {
               .object({
                 locality: z.string().nullable(),
                 pincode: z.string().nullable(),
+                landmark: z.string().nullable().optional(),
               })
               .nullable()
-              .describe("Client's locality and pincode only, never the full address"),
+              .describe(
+                "Client's locality, pincode and the landmark the advisor entered, never the full address. Null when none is known: never guess a place or pincode",
+              ),
             special_care_requirements: z.string().nullable(),
             other_conditions: z.string().nullable(),
             booking_status: z.string().nullable(),
+            still_looking_for_caregiver: z
+              .boolean()
+              .optional()
+              .describe(
+                "False when the booking is marked Lost, cancelled or already started: the client no longer needs a caregiver from this search",
+              ),
             patient_details: z.record(z.string(), z.any()),
             enquired_caregiver: z.record(z.string(), z.any()),
           })
