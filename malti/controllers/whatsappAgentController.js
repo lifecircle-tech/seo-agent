@@ -131,7 +131,7 @@ export async function handleWhatsAppAgentMessage(req, res) {
     const systemPrompt = buildSystemPrompt(role, ctx ?? {});
     const userMsg      = `Customer WhatsApp message: "${message}"`;
 
-    const reply = await callClaude(systemPrompt, userMsg, 256);
+    const reply = await callClaude(systemPrompt, userMsg, 256, "malti.whatsapp_reply");
     maltiLogger.info(LOG, "Claude reply", { reply: reply.slice(0, 100) });
 
     await sendTextReply(phone, reply);

@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import { logger } from "../utils/logger";
+import { recordAiUsage } from "../../ai-usage";
 import { SLACK_TOOL_PURPOSE } from "../config/slack-channels";
 import {
   insertAgentAction,
@@ -158,6 +159,7 @@ async function classifyConversation(args: {
     .filter((a) => a.action_type !== "lookup" && a.action_type !== "reference")
     .map((a) => ({ type: a.action_type, input: a.input, failed: a.is_error }));
 
+  const startedAt = Date.now();
   const response = await client.messages.parse({
     model: AUDIT_MODEL,
     max_tokens: 600,
@@ -179,6 +181,7 @@ ${args.final_response || "(none)"}`,
     ],
     output_config: { format: zodOutputFormat(ConversationAssessment) },
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.run_audit", response, startedAt });
 
   return { assessment: response.parsed_output, usage: response.usage };
 }

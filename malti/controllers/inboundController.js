@@ -88,7 +88,7 @@ City: ${lead.city ?? "Unknown"}
 Message: ${lead.message ?? ""}`;
 
   try {
-    const raw = await callClaude(systemPrompt, userPrompt, 512);
+    const raw = await callClaude(systemPrompt, userPrompt, 512, "malti.lead_score");
     const parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
     const total = parsed.total ?? ((parsed.need_clarity ?? 0) + (parsed.urgency ?? 0) + (parsed.budget ?? 0) + (parsed.city ?? 0));
     const grade = total >= 70 ? "hot" : total >= 40 ? "warm" : "cold";

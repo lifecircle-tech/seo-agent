@@ -6,6 +6,7 @@ import {
 } from "@anthropic-ai/sdk/resources";
 import * as dotenv from "dotenv";
 import { logger } from "../utils/logger.js";
+import { recordAiUsage } from "../../ai-usage.js";
 
 // Import controllers for database operations
 import { listSitesConfigs } from "../controllers/sites.controller.js";
@@ -113,12 +114,16 @@ async function callWithRetry(
   client: Anthropic,
   label: string,
   params: MessageCreateParamsNonStreaming,
+  action: string = "seo.weekly_report",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
-      return await client.messages.create(params);
+      const startedAt = Date.now();
+      const response = await client.messages.create(params);
+      void recordAiUsage({ feature: "seo", action, response, startedAt });
+      return response;
     } catch (exc: any) {
       lastExc = exc as Error;
       if (attempt < MAX_RETRIES - 1) {

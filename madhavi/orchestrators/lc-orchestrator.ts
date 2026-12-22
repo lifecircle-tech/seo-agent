@@ -3,6 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp";
 import { logger } from "../utils/logger";
+import { recordAiUsage } from "../../ai-usage";
 import { getChatMessages } from "../../MCPs/services/whatsapp.service";
 import {
   getCareGiverActiveBookingDetails,
@@ -396,6 +397,7 @@ async function runLoop({
   try {
     while (true) {
       logger.log("Inside loop...");
+      const startedAt = Date.now();
       const response = await client.messages.create({
         model: CLAUDE_MODEL,
         max_tokens: 5000,
@@ -403,6 +405,7 @@ async function runLoop({
         system: system_blocks,
         messages,
       });
+      void recordAiUsage({ feature: "madhavi", action: `madhavi.agent_${agentKey}`.slice(0, 64), response, startedAt, refType: run_id ? "agent_run" : null, refId: run_id });
       request_completed_at = new Date().toISOString();
 
       messages.push({ role: "assistant", content: response.content });
@@ -822,6 +825,7 @@ work — you only decide who should handle it.
   default only when the ambiguity is about "something isn't working"`;
 
   logger.log("Running agent router orchestrator...");
+  const startedAt = Date.now();
   const response = await client.messages.create({
     model: "claude-haiku-4-5",
     max_tokens: 300,
@@ -836,6 +840,7 @@ work — you only decide who should handle it.
     tool_choice: { type: "any" },
     messages: messages,
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.router", response, startedAt });
 
   logger.debug("Stop Reason" + response.stop_reason);
   logger.debug("USAGE", response.usage);

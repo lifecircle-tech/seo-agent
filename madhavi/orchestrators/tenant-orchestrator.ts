@@ -3,6 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp";
 import { logger } from "../utils/logger";
+import { recordAiUsage } from "../../ai-usage";
 import { getChatMessages } from "../../MCPs/services/whatsapp.service";
 import { recordTenantAgentTokensUsage } from "../services/tenant-token-usage.service";
 import { getAllTenants } from "../services/tenant.service";
@@ -183,6 +184,7 @@ async function runLoop({
   // TODO: uncomment while loop when message to supervisor feature is implemented
   // while (true) {
   //   logger.log("Inside loop...");
+  const startedAt = Date.now();
   const response = await client.messages.create({
     model: "claude-sonnet-5",
     max_tokens: 5000,
@@ -190,6 +192,7 @@ async function runLoop({
     system: system_blocks,
     messages,
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.tenant_agent", response, startedAt });
   request_completed_at = new Date().toISOString();
 
   messages.push({ role: "assistant", content: response.content });

@@ -8,6 +8,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
+import { recordAiUsage } from "../../ai-usage";
 import { TRIAGE_TOPICS, SERVICE_REQUESTS, isAfterHours, type Classification, type SenderType, type TriageChannel } from "./triage.rules";
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 60_000, maxRetries: 1 });
@@ -105,6 +106,7 @@ export async function classifyMessage(args: {
     .slice(-10)
     .map((m) => `${m.direction === "in" ? "THEM" : "US"}: ${String(m.text || "").slice(0, 500)}`)
     .join("\n");
+  const startedAt = Date.now();
   const response = await client.messages.parse({
     model: MODEL(),
     max_tokens: 4000,
@@ -128,6 +130,7 @@ ${args.text.slice(0, 2000)}`,
       },
     ],
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.triage_classify", response, startedAt, refType: "triage_channel", refId: args.channel });
   if (response.stop_reason === "refusal" || !response.parsed_output) return null;
   const p = response.parsed_output as z.infer<typeof ClassificationSchema>;
   return {
@@ -167,6 +170,7 @@ export async function draftAnswer(args: {
   facts: unknown;
 }): Promise<{ reply: string | null; usage: Usage }> {
   const facts = JSON.stringify(args.facts).slice(0, 12000);
+  const startedAt = Date.now();
   const response = await client.messages.parse({
     model: MODEL(),
     max_tokens: 4000,
@@ -189,6 +193,7 @@ ${facts}`,
       },
     ],
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.triage_answer", response, startedAt, refType: "triage_channel", refId: args.channel });
   const usage = { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens };
   if (response.stop_reason === "refusal" || !response.parsed_output) return { reply: null, usage };
   const p = response.parsed_output as z.infer<typeof AnswerSchema>;

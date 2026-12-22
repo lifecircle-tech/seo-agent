@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { webApi } from "@slack/bolt";
 import { logger } from "../utils/logger";
+import { recordAiUsage } from "../../ai-usage";
 import { getSlackChannel } from "../config/slack-channels";
 import {
   countActionsByType,
@@ -197,6 +198,7 @@ async function writeNarrative(date: string) {
   const runs = await findRunSummaries(from, to);
   if (runs.length === 0) return null;
 
+  const startedAt = Date.now();
   const response = await client.messages.create({
     model: REPORT_MODEL,
     max_tokens: 1000,
@@ -218,6 +220,7 @@ async function writeNarrative(date: string) {
       },
     ],
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.daily_report", response, startedAt, refType: "report_date", refId: date });
 
   return response.content
     .filter((block) => block.type === "text")

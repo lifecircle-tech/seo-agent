@@ -4,6 +4,7 @@ import {
   MessageCreateParamsNonStreaming,
 } from "@anthropic-ai/sdk/resources";
 import { logger } from "../utils/logger.js";
+import { recordAiUsage } from "../../ai-usage.js";
 import { renderPrompt, seoAgentModel } from "../prompts/index.js";
 
 const MAX_RETRIES = 3;
@@ -33,12 +34,16 @@ async function callWithRetry(
   client: Anthropic,
   label: string,
   params: MessageCreateParamsNonStreaming,
+  action: string = "seo.page_content",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
-      return await client.messages.create(params);
+      const startedAt = Date.now();
+      const response = await client.messages.create(params);
+      void recordAiUsage({ feature: "seo", action, response, startedAt });
+      return response;
     } catch (exc: any) {
       lastExc = exc as Error;
       if (attempt < MAX_RETRIES - 1) {
@@ -89,7 +94,7 @@ export async function analyseWithAI(
           content: prompt,
         },
       ],
-    });
+    }, "seo.page_content");
 
     logger.debug(`[page-content] Stop reason: ${response.stop_reason}`);
     logger.debug(`[page-content] Usage: `, response.usage);
@@ -143,7 +148,7 @@ export async function analyseFAQwithAI(
           content: prompt,
         },
       ],
-    });
+    }, "seo.page_faq");
 
     logger.debug(`[page-content] Stop reason: ${response.stop_reason}`);
     logger.debug(`[page-content] Usage: `, response.usage);

@@ -11,7 +11,8 @@ async function translateText(text, targetLang) {
   const result = await callClaude(
     `Translate the following text to language code "${targetLang}". Return ONLY the translated text, no explanation.`,
     text,
-    1024
+    1024,
+    "malti.voice_translate"
   );
   return result.trim();
 }

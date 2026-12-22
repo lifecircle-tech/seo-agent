@@ -13,6 +13,7 @@ const { Parser } = sqlParser;
 import { createHash } from "node:crypto";
 import { logger } from "../../madhavi/utils/logger";
 import { lc_pool } from "../../db";
+import { recordAiUsage } from "../../ai-usage";
 import { RowDataPacket } from "mysql2";
 // import sample from "../../sample/sample";
 
@@ -576,6 +577,7 @@ function createSqlGenerator(
 
   /* ---- cheap fallback routers (names only) ---- */
   const route = async (system: string, user: string): Promise<string[]> => {
+    const startedAt = Date.now();
     const res = await client.messages.create({
       model,
       max_tokens: 300,
@@ -583,6 +585,7 @@ function createSqlGenerator(
       system,
       messages: [{ role: "user", content: user }],
     });
+    void recordAiUsage({ feature: "madhavi", action: "madhavi.cg_search_route", response: res, startedAt });
     const out = textOf(res).trim();
     logger.debug("Stop Reason", res.stop_reason);
     logger.debug("USAGE", res.usage);
@@ -692,6 +695,7 @@ function createSqlGenerator(
     let lastErr: string | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const startedAt = Date.now();
       const res = await client.messages.create({
         model,
         max_tokens: maxOutputTokens,
@@ -703,6 +707,7 @@ function createSqlGenerator(
         ],
         messages,
       });
+      void recordAiUsage({ feature: "madhavi", action: "madhavi.cg_search_sql", response: res, startedAt });
 
       const text = cleanSql(textOf(res));
       logger.debug("Stop Reason", res.stop_reason);

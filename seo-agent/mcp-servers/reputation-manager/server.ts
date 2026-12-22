@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createApprovalQueue } from "../cms-connector/server.js";
 import { gbpFetch, listLocations } from "../gbp-manager/server.js";
 import { getGbpOAuth, getGbpReviewsClient } from "../../../libs/google.js";
+import { recordAiUsage } from "../../../ai-usage.js";
 
 // ── Helpers ───────────────────────────────────────────────────────────
 
@@ -166,11 +167,13 @@ Response guidelines:
 
 Return ONLY the response text, nothing else.`;
 
+  const startedAt = Date.now();
   const response = await client.messages.create({
     model: "claude-haiku-4-5",
     max_tokens: 256,
     messages: [{ role: "user", content: prompt }],
   });
+  void recordAiUsage({ feature: "seo", action: "seo.review_reply", response, startedAt });
 
   const draft = response.content
     .filter((b) => b.type === "text")

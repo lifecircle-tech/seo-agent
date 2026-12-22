@@ -70,7 +70,7 @@ async function callWithRetry(
   let lastExc: Error = new Error("No attempts made");
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
-      return await getAIResponse(label, params);
+      return await getAIResponse(label, params, { action: "seo.monthly_audit" });
     } catch (exc: any) {
       lastExc = exc as Error;
       if (attempt < MAX_RETRIES - 1) {

@@ -94,7 +94,7 @@ async function callWithRetry(
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
-      return await getStreamedAIResponse(label, params);
+      return await getStreamedAIResponse(label, params, { action: "seo.monthly_discovery" });
     } catch (exc: any) {
       lastExc = exc as Error;
       if (attempt < MAX_RETRIES - 1) {

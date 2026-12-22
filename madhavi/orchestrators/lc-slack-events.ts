@@ -2,6 +2,7 @@ import "dotenv/config";
 import Anthropic from "@anthropic-ai/sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index";
 import { logger } from "../utils/logger";
+import { recordAiUsage } from "../../ai-usage";
 import { App, LogLevel, type webApi, SocketModeReceiver } from "@slack/bolt";
 import { getAgentsPrompt } from "../services/prompts.service";
 
@@ -53,6 +54,7 @@ async function runAgent(input: AgentInput): Promise<string> {
     },
   ];
 
+  const startedAt = Date.now();
   const response = await client.messages.create({
     model: "claude-sonnet-5",
     max_tokens: 5000,
@@ -60,6 +62,7 @@ async function runAgent(input: AgentInput): Promise<string> {
     system: system_blocks,
     messages,
   });
+  void recordAiUsage({ feature: "madhavi", action: "madhavi.placement_search_slack", response, startedAt });
   //   request_completed_at = new Date().toISOString();
 
   messages.push({ role: "assistant", content: response.content });

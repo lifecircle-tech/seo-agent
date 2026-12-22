@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { logger } from "../utils/logger";
+import { recordAiUsage } from "../../ai-usage";
 import { connectMcp } from "./lc-orchestrator";
 import {
   getAgentsPrompt,
@@ -283,6 +284,7 @@ export async function runSlackChannelAgent({
 
     // for (let turn = 0; turn < MAX_TURNS; turn++) {
     while (true) {
+      const startedAt = Date.now();
       const response = await client.messages.create({
         model: SLACK_AGENT_MODEL,
         max_tokens: SLACK_AGENT_MAX_TOKENS,
@@ -294,6 +296,7 @@ export async function runSlackChannelAgent({
         // prompt asks for a tool call first, and the check below sends the
         // model back once if not.
       });
+      void recordAiUsage({ feature: "madhavi", action: "madhavi.slack_agent", response, startedAt });
       turn++;
       request_completed_at = new Date().toISOString();
       input_tokens += response.usage.input_tokens;

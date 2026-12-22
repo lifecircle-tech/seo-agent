@@ -8,6 +8,7 @@ import { RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../db.js";
 import { wpFetch } from "../../../libs/wordpress.js";
 import { logger } from "../../utils/logger.js";
+import { recordAiUsage } from "../../../ai-usage.js";
 import { isUrlRedirected, redirectingToURL } from "../../../libs/functions.js";
 import { seoAgentModel } from "../../prompts/index.js";
 
@@ -20,11 +21,15 @@ async function callWithRetry(
   client: Anthropic,
   label: string,
   params: MessageCreateParamsNonStreaming,
+  action: string = "seo.link_structure",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
-      return await client.messages.create(params);
+      const startedAt = Date.now();
+      const response = await client.messages.create(params);
+      void recordAiUsage({ feature: "seo", action, response, startedAt });
+      return response;
     } catch (exc: any) {
       lastExc = exc as Error;
       if (attempt < MAX_RETRIES - 1) {

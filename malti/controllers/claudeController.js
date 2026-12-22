@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { maltiLogger } from "../utils/maltiLogger.js";
+import { recordAiUsage } from "../../ai-usage.js";
 
 const LOG = "LLM";
 
@@ -54,12 +55,14 @@ export async function complete(req, res) {
       return res.json({ success: true, text, usage });
     }
     maltiLogger.info(LOG, `Calling Anthropic Claude`, { model: DEFAULT_MODEL });
+    const startedAt = Date.now();
     const message = await anthropicClient.messages.create({
       model: DEFAULT_MODEL,
       max_tokens,
       messages: [{ role: "user", content: user }],
       system,
     });
+    void recordAiUsage({ feature: "malti", action: "malti.complete_api", response: message, startedAt });
     const text = message.content[0]?.type === "text" ? message.content[0].text : "";
     maltiLogger.info(LOG, `Claude response`, { usage: message.usage });
     return res.json({ success: true, text, usage: message.usage });
@@ -69,19 +72,21 @@ export async function complete(req, res) {
   }
 }
 
-// Internal helper used by other controllers
-export async function callClaude(system, user, maxTokens = 4096) {
+// Internal helper used by other controllers. `action` names the call on the AI Cost dashboard.
+export async function callClaude(system, user, maxTokens = 4096, action = "malti.other") {
   if (USE_LOCAL) {
     maltiLogger.debug(LOG, `callClaude → Ollama`, { model: LOCAL_MODEL });
     const { text } = await callOllama(system, user, maxTokens);
     return text;
   }
   maltiLogger.debug(LOG, `callClaude → Anthropic`, { model: DEFAULT_MODEL });
+  const startedAt = Date.now();
   const message = await anthropicClient.messages.create({
     model:      DEFAULT_MODEL,
     max_tokens: maxTokens,
     messages:   [{ role: "user", content: user }],
     system,
   });
+  void recordAiUsage({ feature: "malti", action, response: message, startedAt });
   return message.content[0]?.type === "text" ? message.content[0].text : "";
 }

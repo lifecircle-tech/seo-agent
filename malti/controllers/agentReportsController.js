@@ -328,7 +328,7 @@ async function fetchBolnaScreeningExecutions(limit = 30) {
 }
 
 async function claudeJSON(systemPrompt, userMsg) {
-  const raw = await callClaude(systemPrompt, userMsg, 4096);
+  const raw = await callClaude(systemPrompt, userMsg, 4096, "malti.call_analysis_report");
   const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/i, "").trim();
   try { return JSON.parse(cleaned); } catch { return null; }
 }
@@ -468,7 +468,7 @@ Tables available:
 ${schemaBlock}`;
 
   const user = `Task: ${task}`;
-  const raw  = await callClaude(system, user, 512);
+  const raw  = await callClaude(system, user, 512, "malti.report_sql");
   // Strip any accidental markdown fences
   return raw.replace(/^```(?:sql)?\s*/i, "").replace(/\s*```\s*$/i, "").trim();
 }
@@ -515,7 +515,7 @@ async function generateDbReport(agentKey, agent) {
     .replace(/TODAY_DATE/g, istDate);
   const userMsg     = `Total records: ${rows.length}\n\n${JSON.stringify(rows, null, 2)}`;
 
-  const text = await callClaude(systemPrompt, userMsg, 2048);
+  const text = await callClaude(systemPrompt, userMsg, 2048, "malti.db_report");
   return makeReport(agentKey, agent, text, rows.length, start);
 }
 
