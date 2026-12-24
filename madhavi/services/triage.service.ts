@@ -6,6 +6,9 @@
 //   TRIAGE_SEND=on        really send / close; anything else (unset, off, a typo) is a dry run:
 //                         decide and record everything, send / close nothing
 //   TRIAGE_GROUPS=true    also triage client WhatsApp groups (default off)
+//   CHAT_ACTIONS=…        what Madhavi does in the client app chat (actions.rules.ts): booking (book a
+//                         service, booking.service.ts), pay (a Pay card under dues answers), …
+//                         BOOKING_AGENT=on also switches on booking. Off: those go to the team as before.
 import { logger } from "../utils/logger";
 import { postToSlackChannel } from "../../MCPs/services/slack.service";
 import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
@@ -17,10 +20,14 @@ import {
   type TriageChannel, type SenderType, type Classification, type RouteDecision, type LeadOwner,
 } from "./triage.rules";
 import {
-  identifyPhone, getConversation, getChatState, postLeadNote, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket,
+  identifyPhone, getConversation, getChatState, postLeadNote, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket, actionCard,
   type IdentityMatch, type ConversationContext,
 } from "./triage.backends";
 import { classifyMessage, draftAnswer, type Usage } from "./triage.ai";
+import { HUMAN_ONLY_TOPICS } from "./triage.rules";
+import { runBookingStep, getActiveBookingSession } from "./booking.service";
+import { BOOKING_TOPIC, canBook, fixedLine } from "./booking.rules";
+import { enabledActions, answerCardAction, cardExtra, cardLine, needsPersonWithoutCard, CARD_BUTTONS, AGENT_TOPICS } from "./actions.rules";
 
 export interface TriageInbound {
   channel: TriageChannel;
@@ -225,8 +232,8 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
   const now = new Date();
   const usage: Usage = { input_tokens: 0, output_tokens: 0 };
   const add = (u?: Usage) => { if (u) { usage.input_tokens += u.input_tokens; usage.output_tokens += u.output_tokens; } };
-  const send = async (text: string, ack: boolean, topic: string | null = null) =>
-    dryRun() ? { ok: true, stale: false } : sendReply(p.channel, p.conversation_ref, p.source_msg_id, text, { markRead: !ack, ack, topic });
+  const send = async (text: string, ack: boolean, topic: string | null = null, card: Record<string, unknown> | null = null) =>
+    dryRun() ? { ok: true, stale: false } : sendReply(p.channel, p.conversation_ref, p.source_msg_id, text, { markRead: !ack, ack, topic, card });
 
   try {
     // 0. a tap on one of our template buttons → its own flow replies; record it and stop (no Slack, no close)
@@ -316,19 +323,76 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
       return;
     }
 
+    // 3c. booking assistant (client app chat, BOOKING_AGENT=on): a booking chat in progress, or a client who
+    //     wants to book. Emergencies, complaints, cancellations and money disputes keep their usual route.
+    //     Also an equipment / doctor / therapy / tests request (extra_service), drafted by the same agent.
+    const actionsOn = enabledActions(process.env);
+    const agentTopic = AGENT_TOPICS[c.topic];
+    const bookingOn = canBook({
+      channel: p.channel, senderType: who.type, clientUserId: who.clientUserId, on: actionsOn.has("booking") || actionsOn.has("service_request"),
+    });
+    if (bookingOn && !d.urgent && !aiError && !HUMAN_ONLY_TOPICS.has(c.topic as any)) {
+      const session = dryRun() ? null : await getActiveBookingSession(p.channel, p.conversation_ref).catch((err) => {
+        logger.error("[triage] booking session read failed:", err);
+        return null;
+      });
+      const start = !session && !!agentTopic && actionsOn.has(agentTopic) && d.route === "AUTO_ANSWER";
+      if (session || start) {
+        const bk = await runBookingStep({
+          channel: "app_chat", conversationRef: p.conversation_ref, userId: who.clientUserId as number, firstName: firstName(who.name),
+          text: p.text || "", itemId, now, dryRun: dryRun(), context: (await conversation()).messages,
+          send: (text, card) => send(text, false, BOOKING_TOPIC, card),
+          onRound: typing ? () => setTyping(p.channel, p.conversation_ref, true) : undefined,
+          addUsage: add,
+          allow: { booking: actionsOn.has("booking"), requests: actionsOn.has("service_request") },
+        }, session);
+        if (bk.outcome === "done") return;
+        if (bk.outcome === "handoff") {
+          c = { ...c, topic: BOOKING_TOPIC, summary: bk.summary, handoff_reply: bk.replyText ?? fixedLine("handoff", firstName(who.name)), restricted: false };
+          d = { route: "HUMAN", reason: bk.reason, ack: true, urgent: false, silent: false };
+          await updateTriageItem(itemId, { topic: BOOKING_TOPIC, route: "HUMAN", route_reason: d.reason });
+        } else if (start) {
+          // classified as a booking, but the assistant found it is not one: a person reads it
+          d = { route: "HUMAN", reason: "booking assistant: not a booking after all", ack: true, urgent: false, silent: false };
+          await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason });
+        }
+      }
+    }
+    // A new booking / service request Madhavi cannot help with here (WhatsApp, switched off, not a known
+    // client): the team, in #leads.
+    if (agentTopic && d.route === "AUTO_ANSWER") {
+      d = { route: "HUMAN", reason: bookingOn ? "booking assistant did not take it" : "booking assistant: app chat only (BOOKING_AGENT)", ack: true, urgent: false, silent: false };
+      await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason });
+    }
+
     // 4. routine → answer from the person's own records (and ops' notice for the topic, when there is one)
     const notice = d.urgent ? null : activeNotice(config.get(c.topic), now);
+    // A card under the answer that opens the app's own screen (Pay my dues, a receipt, attendance…), looked
+    // up first so the answer can point to its button. A failed lookup only means no card.
+    const cardAction = d.route === "AUTO_ANSWER"
+      ? answerCardAction({ topic: c.topic, channel: p.channel, senderType: who.type, clientUserId: who.clientUserId, on: actionsOn })
+      : null;
+    const card = cardAction
+      ? await actionCard(cardAction, who.clientUserId as number, cardExtra(cardAction, { topic: c.topic, text: p.text || "" })).catch(() => null)
+      : null;
+    // Extend / rate / raise a request are done in the app: with no card to show (WhatsApp, the action off,
+    // nothing to extend or rate), a person helps instead of an answer that cannot do it.
+    if (d.route === "AUTO_ANSWER" && needsPersonWithoutCard(c.topic, card ? cardAction : null)) {
+      d = { route: "HUMAN", reason: `${c.topic}: done in the app, no card to show here`, ack: true, urgent: false, silent: false };
+      await updateTriageItem(itemId, { route: "HUMAN", route_reason: d.reason });
+    }
     if (d.route === "AUTO_ANSWER") {
       const audience = lookupAudience(c.topic, who.type);
       const id = audience === "caregiver" ? who.hpUniqueId : c.topic === "new_enquiry" ? 0 : who.clientUserId;
       const facts = id === null ? undefined : await lookupFacts(audience, c.topic, id);
       let reply: string | null = null;
       let draftError: string | null = null;
-      if (facts || notice) {
+      if (facts || notice || card) {
         try {
           const a = await draftAnswer({
             channel: p.channel, topic: c.topic, language: c.language || "en", firstName: firstName(who.name), question: p.text || "",
-            facts: notice ? { records: facts ?? null, team_notice: notice } : facts,
+            facts: notice ? { records: facts ?? null, team_notice: notice } : facts ?? null,
+            appCard: card && cardAction ? CARD_BUTTONS[cardAction] : null,
           });
           add(a.usage);
           reply = a.reply;
@@ -337,13 +401,16 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
           logger.error(`[triage] answer failed (${draftError}) for ${p.channel}#${p.conversation_ref}`);
         }
       }
+      // The records did not answer it, but the card does what was asked: a short line and the card.
+      // (Not a call back: an enquiry the FAQ cannot answer still goes to our team.)
+      if (!reply && card && cardAction && cardAction !== "callback" && !draftError) reply = cardLine(cardAction, c.language || "en", firstName(who.name));
       if (reply) {
-        const r = await send(reply, false, c.topic);
+        const r = await send(reply, false, c.topic, card);
         await updateTriageItem(itemId, {
           reply_text: reply,
           status: dryRun() ? "dry_run" : r.stale ? "closed" : r.ok ? "answered" : "failed",
           answered_at: r.ok && !r.stale ? now : null,
-          route_reason: r.stale ? "routine; skipped, newer message or staff replied" : "routine",
+          route_reason: r.stale ? "routine; skipped, newer message or staff replied" : card ? `routine, with the ${cardAction} card` : "routine",
           error: r.ok || r.stale ? null : "send failed",
         });
         if (r.ok && !r.stale) await shareAnswerWithTeam(p, who, reply, itemId);

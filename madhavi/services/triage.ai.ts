@@ -48,6 +48,13 @@ topic:
 - cm_contact: who is my Care Manager / their number (a client, or a caregiver asking for the CM of their current duty)
 - plan_details: service hours, shift timings, which service is booked
 - new_enquiry: someone asking about our services, availability or how to start (not an existing customer question). A general question (what we offer, what a caregiver does, how it works) is AUTO_ANSWER, answered from our FAQ; wanting a booking, a price or a call back is HUMAN.
+- new_booking: a known CLIENT (SENDER is client) who wants to book a NEW service: a caregiver, attendant or nurse for a senior, now or from a date, or who is answering the questions of a booking already being arranged in this chat (which senior, address, dates, care needs, "yes book it"). Route AUTO_ANSWER. From anyone who is not a known client it is new_enquiry. A question about a booking already made is booking_status; changing or stopping the current service is service_cancel or other.
+- extra_service: a known CLIENT who wants medical equipment (wheelchair, hospital bed, oxygen concentrator…), a doctor consultation, physiotherapy or other therapy, or diagnostic / lab tests at home, or who is answering the questions of such a request already being arranged in this chat. Route AUTO_ANSWER. From anyone who is not a known client it is new_enquiry.
+- attendance: a client asking about their caregiver's attendance: days present or absent, this month's attendance, the attendance report. Route AUTO_ANSWER.
+- care_plan: a client asking for the senior's care plan (PCP), its PDF, or what it says. Route AUTO_ANSWER.
+- extend_booking: a client who wants to extend, renew or continue their current service past its end date. Route AUTO_ANSWER. Stopping, pausing or shortening the service is service_cancel.
+- rate_caregiver: a client who wants to rate their caregiver or give them feedback or praise. Route AUTO_ANSWER. A complaint about the caregiver is complaint.
+- raise_request: a client who wants to raise a request (a ticket) about their running service that is not a complaint, a cancellation or pause, a payment dispute or a health problem: a caregiver replacement, a change of shift or timing, something for the caregiver, another request. Route AUTO_ANSWER: they send it from the app. Urgent (the caregiver left, no one is with the senior today) is high severity.
 - salary_payment: caregiver asking whether / when their payment for work done (they often call it "salary") was paid, and how much
 - payment_breakup: caregiver asking HOW their payment was worked out: the breakup, why it is less than expected, what a deduction (hostel, advance, travel, TDS, other) is. If they say a deduction or amount is WRONG or want money back, that is money_dispute instead.
 - advance_request: caregiver asking about an advance already requested (a NEW advance request is still this topic, but route HUMAN)
@@ -158,6 +165,7 @@ Write a short, warm reply (at most 4 short sentences; a payment breakup may use 
 - Reply in the requested language and script.
 - For a group chat, keep it to one or two sentences and never mention money.
 - Sign nothing; no greeting longer than "Hi <first name>,".
+- APP CARD (the LifeCircle app chat only): when the message names an app card, a card with that button appears under your reply and opens the app's own screen for it (pay, see the attendance, open the care plan, extend, rate, raise the request, the PDF…). Then answer briefly from FACTS and tell them to tap that button to do it in the app; if FACTS say little, one sentence pointing to the button is enough (can_answer=true). Never write links or app menu steps, and never say it is already done.
 - Payment breakup (FACTS from payment_breakup): show it as short lines in this order — shifts worked; earnings (+ additional earnings if any); each deduction with its amount, and its "how" when how_worked_out gives one; TDS with its percent; amount paid to the bank, date and mode. Use the most recent payment unless they name a month. If they ask about a deduction that FACTS do not explain (for example "other" with no how_worked_out line), set can_answer=false. Never say a deduction is right or wrong, and never promise a change.
 - Caregivers are independent contractors, not employees: to a caregiver say "payment" or "payment for your work", never "salary", "wages" or "employee" (even if they wrote "salary"). Advances are "adjusted against your payments", not "recovered from your pay".`;
 
@@ -168,6 +176,8 @@ export async function draftAnswer(args: {
   firstName: string | null;
   question: string;
   facts: unknown;
+  /** The button of the card under the reply (app chat), or null. */
+  appCard?: string | null;
 }): Promise<{ reply: string | null; usage: Usage }> {
   const facts = JSON.stringify(args.facts).slice(0, 12000);
   const startedAt = Date.now();
@@ -189,7 +199,9 @@ QUESTION:
 ${args.question.slice(0, 2000)}
 
 FACTS:
-${facts}`,
+${facts}${args.appCard ? `
+
+APP CARD UNDER YOUR REPLY: button "${args.appCard}"` : ""}`,
       },
     ],
   });

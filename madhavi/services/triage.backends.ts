@@ -167,13 +167,18 @@ export async function raiseTicket(body: {
 /** Send Madhavi's message. `stale` = the person wrote again or staff answered first. */
 // ack=true: an acknowledgement only; the chat stays in the staff "awaiting reply" queues.
 // topic: what an ANSWER was about; app chat stores it so the app can offer follow-up questions.
-export async function sendReply(channel: TriageChannel, ref: string, sourceMsgId: string, text: string, opts: { markRead: boolean; ack: boolean; topic?: string | null }) {
+export async function sendReply(
+  channel: TriageChannel, ref: string, sourceMsgId: string, text: string,
+  opts: { markRead: boolean; ack: boolean; topic?: string | null; card?: Record<string, unknown> | null },
+) {
   let r: CallResult;
   if (channel === "wa_business")
     r = await server(`/internal/api/wa-triage/conversations/${ref}/reply`, "POST", { text, wamid: sourceMsgId, mark_read: opts.markRead, ack: opts.ack });
   else if (channel === "app_chat")
     r = await hp(`/internal/chat-triage/threads/${ref}/reply`, "POST", {
       text, message_id: Number(sourceMsgId), ack: opts.ack, ...(opts.topic && !opts.ack ? { topic: opts.topic } : {}),
+      // A card under the answer (booking assistant): the app draws it; hp-backend stores it (n_chat_message.card_json).
+      ...(opts.card && !opts.ack ? { card: opts.card } : {}),
     });
   else if (channel === "wa_group")
     r = await hp(`/internal/chat-triage/groups/${ref}/reply`, "POST", { text });
@@ -199,4 +204,52 @@ export async function closeConversation(channel: TriageChannel, ref: string, sou
     r = await hp(`/internal/chat-triage/threads/${ref}/close`, "POST", { message_id: Number(sourceMsgId) });
   else return { ok: true, stale: false };
   return { ok: r.ok, stale: r.status === 409 };
+}
+
+// ── Booking assistant (client app chat): the server's read-only booking facts (triage.booking.js) ──────
+// user_id is always the app login's (TriageInbound.sender.user_id), never model output.
+
+export interface BookingCall<T = any> { ok: boolean; status: number; data: T | null; message: string | null }
+
+const bookingData = (r: CallResult): BookingCall => ({
+  ok: r.ok, status: r.status, data: r.ok ? (r.data?.data ?? null) : null,
+  message: r.ok ? null : [
+    String(r.data?.message || (r.status ? `HTTP ${r.status}` : "server not reachable")),
+    r.data?.errors && Object.keys(r.data.errors).length ? JSON.stringify(r.data.errors) : null,
+  ].filter(Boolean).join(": ").slice(0, 500),
+});
+
+export async function bookingCities(): Promise<BookingCall> {
+  return bookingData(await server("/internal/api/wa-triage/booking/cities", "GET"));
+}
+
+/** categoryId: 1 Nursing, 2 Caregiving (null: both), 3–6 a kind of service request. */
+export async function bookingServices(cityId: number, categoryId: number | null): Promise<BookingCall> {
+  const q = `city_id=${encodeURIComponent(String(cityId))}${categoryId ? `&category_id=${categoryId}` : ""}`;
+  return bookingData(await server(`/internal/api/wa-triage/booking/services?${q}`, "GET"));
+}
+
+export async function bookingConditions(): Promise<BookingCall> {
+  return bookingData(await server("/internal/api/wa-triage/booking/conditions", "GET"));
+}
+
+export async function bookingClient(userId: number): Promise<BookingCall> {
+  return bookingData(await server("/internal/api/wa-triage/booking/client", "POST", { user_id: userId }));
+}
+
+/** { ok, problems, card, text }: the server checks the draft against the client's own records. */
+export async function bookingCheck(userId: number, draft: Record<string, unknown>): Promise<BookingCall> {
+  return bookingData(await server("/internal/api/wa-triage/booking/check", "POST", { user_id: userId, draft }));
+}
+
+/** An equipment / doctor / therapy / tests request draft (categories 3–6) → the service_draft card, or problems. */
+export async function bookingCheckRequest(userId: number, draft: Record<string, unknown>): Promise<BookingCall> {
+  return bookingData(await server("/internal/api/wa-triage/booking/check-request", "POST", { user_id: userId, draft }));
+}
+
+/** A card under a chat answer (server triage.actions.js): { card } or null when there is nothing to show. */
+export async function actionCard(action: string, userId: number, extra: { booking_id?: number | null; kind?: string | null; details?: string | null } = {}): Promise<Record<string, unknown> | null> {
+  const r = await server(`/internal/api/wa-triage/actions/${encodeURIComponent(action)}`, "POST", { user_id: userId, ...extra });
+  const card = r.ok ? r.data?.data?.card : null;
+  return card && typeof card === "object" && typeof card.type === "string" ? card : null;
 }

@@ -27,6 +27,14 @@ export const TRIAGE_TOPICS = [
   "cm_contact",
   "plan_details",
   "new_enquiry",
+  "new_booking",
+  // client app chat actions: answered with a card that opens the app's own screen (actions.rules.ts)
+  "extra_service",
+  "attendance",
+  "care_plan",
+  "extend_booking",
+  "rate_caregiver",
+  "raise_request",
   // caregiver routine
   "salary_payment",
   "payment_breakup",
@@ -73,6 +81,13 @@ const CLIENT_TOPICS: ReadonlySet<TriageTopic> = new Set([
   "booking_status",
   "cm_contact",
   "plan_details",
+  "new_booking",
+  "extra_service",
+  "attendance",
+  "care_plan",
+  "extend_booking",
+  "rate_caregiver",
+  "raise_request",
 ]);
 
 /** Topics that need a known caregiver. */
@@ -603,21 +618,23 @@ export interface Capabilities {
  * when a person does. Same rules as decideRoute: human-only topics and locked ones are never "answers".
  * A topic switched off is left out entirely.
  */
-export function buildCapabilities(rows: TopicSetting[], live: boolean): Capabilities {
+export function buildCapabilities(rows: TopicSetting[], live: boolean, bookingAgent = false): Capabilities {
   const topics = rows
     .filter((r) => r.mode !== "off")
     .map((r) => ({
       topic: r.topic,
       audience: r.audience,
-      answers: r.mode === "auto" && !r.locked_human && !HUMAN_ONLY_TOPICS.has(r.topic as TriageTopic),
+      // new_booking: Madhavi helps only when the booking assistant is on (BOOKING_AGENT); else our team does.
+      answers: r.mode === "auto" && !r.locked_human && !HUMAN_ONLY_TOPICS.has(r.topic as TriageTopic)
+        && (r.topic !== "new_booking" || bookingAgent),
     }));
   return { live, name: "Madhavi", topics };
 }
 
-/** Which Slack channel a hand-off goes to: emergencies → urgent, new enquiries → #leads-others, rest → triage. */
+/** Which Slack channel a hand-off goes to: emergencies → urgent, new enquiries and new bookings → #leads-others, rest → triage. */
 export function handoffPurpose(topic: string | null, urgent: boolean): "triage" | "triage_urgent" | "leads" {
   if (urgent) return "triage_urgent";
-  return topic === "new_enquiry" ? "leads" : "triage";
+  return topic === "new_enquiry" || topic === "new_booking" || topic === "extra_service" ? "leads" : "triage";
 }
 
 // ─── 4d. PCA leads: the advisor owns the chat (2026-12-16) ──────────────────

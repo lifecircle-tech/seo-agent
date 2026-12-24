@@ -41,6 +41,7 @@ import { runSlaReminders } from "./services/triage.reminders";
 import { getGroup } from "./services/triage.backends";
 import { listTopicSettings } from "./models/triage.model";
 import { buildCapabilities } from "./services/triage.rules";
+import { enabledActions, capabilityActions } from "./services/actions.rules";
 
 // Debounce window: if more messages arrive for the same chat within this
 // window, they collapse into a single agent run after the last one.
@@ -346,7 +347,8 @@ export async function madhavi_server(app: Express) {
     if (!triageAuthorized(req, res)) return;
     try {
       const rows = await listTopicSettings();
-      return res.json(buildCapabilities(rows, triageEnabled() && !triageDryRun()));
+      const actions = enabledActions(process.env);
+      return res.json({ ...buildCapabilities(rows, triageEnabled() && !triageDryRun(), actions.has("booking")), actions: capabilityActions(actions) });
     } catch (err: any) {
       logger.error(`[triage] capabilities failed: ${err?.code || err?.name || "error"}`);
       return res.status(500).json({ error: "internal_error" });
