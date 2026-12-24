@@ -16,6 +16,7 @@ import tenantAgentToolAccessRoutes from "./tenant_agent_tool_access.routes.js";
 import tenantAgentTokensUsageRoutes from "./tenant_agent_tokens_usage.routes.js";
 import mcpToolsRoutes from "./mcp_tools.routes.js";
 import agentAuditRoutes from "./lc-agent-audit.routes.js";
+import agentLogRoutes from "./lc-agent-log.routes.js";
 import recruitmentRoutes from "./lc-recruitment.routes.js";
 import agentsTriggerRoutes from "./agents_trigger.routes.js";
 
@@ -39,6 +40,7 @@ router.use("/tenant-agent-tool-access", tenantAgentToolAccessRoutes);
 router.use("/tenant-agent-tokens-usage", tenantAgentTokensUsageRoutes);
 router.use("/mcp-tool", mcpToolsRoutes);
 router.use("/agent-audit", agentAuditRoutes);
+router.use("/agent-log", agentLogRoutes);
 router.use("/recruitment", recruitmentRoutes);
 router.use("/agents", agentsTriggerRoutes);
 
