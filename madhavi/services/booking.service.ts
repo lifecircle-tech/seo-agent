@@ -6,7 +6,8 @@ import { updateTriageItem } from "../models/triage.model";
 import { getActiveBookingSession, startBookingSession, saveBookingSession, endBookingSession, type BookingSession } from "../models/booking.model";
 import { runBookingTurn } from "./booking.agent";
 import {
-  BOOKING_TOPIC, pendingUserText, appendTurns, safeBookingReply, cardMessageText, fixedLine, draftButton, type AgentAllow,
+  BOOKING_TOPIC, pendingUserText, appendTurns, safeBookingReply, cardMessageText, fixedLine, draftButton, pickMessageText, isPickCard,
+  PICK_WHATS, type AgentAllow, type PickWhat,
 } from "./booking.rules";
 import type { Usage } from "./triage.ai";
 
@@ -49,6 +50,12 @@ export function systemNote(now: Date, firstName: string | null): string {
 
 /** What the card showed, as a note in Madhavi's own turn, so a later change can reuse its ids. */
 function cardNote(card: Record<string, unknown>): string {
+  if (isPickCard(card)) {
+    if (card.what === "start_date" || card.what === "end_date") return `[cards shown to pick the ${String(card.what)}: any day from ${String(card.min)} to ${String(card.max)}]`;
+    const options = Array.isArray(card.options) ? (card.options as { id: number; title: string; group?: string }[]) : [];
+    const key = card.what === "service" ? "service_city_id" : "id";
+    return `[cards shown to pick a ${String(card.what)}: ${JSON.stringify(options.map((o) => ({ [key]: o.id, name: [o.group, o.title].filter(Boolean).join(" · ") })))}]`;
+  }
   const keep = card.type === "service_draft"
     ? ["type", "serviceCityId", "serviceName", "kind", "cityId", "patientId", "addressId", "startDate", "endDate", "what"]
     : ["serviceCityId", "serviceName", "cityId", "patientId", "addressId", "startDate", "endDate", "healthConditionIds", "coupon"];
@@ -114,9 +121,15 @@ export async function runBookingStep(ctx: BookingStepContext, session: BookingSe
   const said = safeBookingReply(r.text);
   let text: string;
   let sentCard: Record<string, unknown> | null = null;
-  if (card) {
+  const cardText = r.kind === "reply" && r.cardText ? r.cardText : "";
+  if (card && isPickCard(card)) {
+    const what: PickWhat = (PICK_WHATS as readonly unknown[]).includes(card.what) ? (card.what as PickWhat) : "senior";
+    const intro = said ?? fixedLine(`pick_${what}`, ctx.firstName);
+    text = pickMessageText(intro, cardText, what);
+    sentCard = { ...card, intro };
+  } else if (card) {
     const intro = said ?? fixedLine("card", ctx.firstName);
-    text = cardMessageText(intro, r.kind === "reply" && r.cardText ? r.cardText : "", draftButton(card));
+    text = cardMessageText(intro, cardText, draftButton(card));
     sentCard = { ...card, intro };
   } else if (said) {
     text = said;
@@ -131,11 +144,13 @@ export async function runBookingStep(ctx: BookingStepContext, session: BookingSe
   const sent = await ctx.send(text, sentCard);
   const ended = r.kind === "stop";
   if (sent.ok && !sent.stale) {
-    await save(ended ? "ended" : "active", sentCard ? `${text}\n${cardNote(sentCard)}` : text, ended ? "client not ready" : null, sentCard);
+    // The session's card is the latest draft; a picker is not one.
+    await save(ended ? "ended" : "active", sentCard ? `${text}\n${cardNote(sentCard)}` : text, ended ? "client not ready" : null,
+      sentCard && !isPickCard(sentCard) ? sentCard : null);
   }
   await updateTriageItem(ctx.itemId, {
     topic: BOOKING_TOPIC, route: "BOOKING", reply_text: text,
-    route_reason: `booking assistant${s ? ` session ${s.id}` : ""}${sentCard ? ": card shown" : ended ? ": client not ready" : ""}${sent.stale ? "; skipped, newer message or staff replied" : ""}`,
+    route_reason: `booking assistant${s ? ` session ${s.id}` : ""}${sentCard ? (isPickCard(sentCard) ? `: ${String(sentCard.what)} picker shown` : ": card shown") : ended ? ": client not ready" : ""}${sent.stale ? "; skipped, newer message or staff replied" : ""}`,
     status: ctx.dryRun ? "dry_run" : sent.stale ? "closed" : sent.ok ? "answered" : "failed",
     answered_at: sent.ok && !sent.stale ? ctx.now : null, error: sent.ok || sent.stale ? null : "send failed",
   });
