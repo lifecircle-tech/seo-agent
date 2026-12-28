@@ -42,6 +42,10 @@ import { getGroup } from "./services/triage.backends";
 import { listTopicSettings } from "./models/triage.model";
 import { buildCapabilities } from "./services/triage.rules";
 import { enabledActions, capabilityActions } from "./services/actions.rules";
+import { regAgentEnabled, regRouteFor, runRegAgentForChat, runContactReply, shouldRouteAppChatToRegAgent, runRegAgentForAppChat } from "./services/regAgent.service";
+import { runRegNudges } from "./services/regAgent.nudges";
+import { runPlanChecks, planCheckAgentFor } from "./services/plan-check.service";
+import { runCoachSessions, coachAgentFor } from "./services/coach.service";
 
 // Debounce window: if more messages arrive for the same chat within this
 // window, they collapse into a single agent run after the last one.
@@ -56,6 +60,13 @@ const AGENT_RUN_DEBOUNCE_MS = 4000;
 const CAREGIVER_REPLY_DEBOUNCE_MS = (() => {
   const ms = Number(process.env.MADHAVI_REPLY_DEBOUNCE_MS);
   return Number.isFinite(ms) && ms >= 1000 && ms <= 120000 ? ms : 30000;
+})();
+
+// Registration chats (AI registration agent): a photo and its caption, or Aadhaar front and back, often
+// come seconds apart; 12 s merges them without a long wait. REG_AGENT_DEBOUNCE_MS overrides (1-60 s).
+const REG_AGENT_DEBOUNCE_MS = (() => {
+  const ms = Number(process.env.REG_AGENT_DEBOUNCE_MS);
+  return Number.isFinite(ms) && ms >= 1000 && ms <= 60000 ? ms : 12000;
 })();
 
 type AgentRunner = (chat_id: string) => Promise<any>;
@@ -197,10 +208,12 @@ cron.schedule(
 
 // Daily at 10 AM IST: the registration agent follows up with caregivers
 // still in registration who have not been contacted for 3 days.
+// With the AI registration agent on (REG_AGENT_ENABLED=1) this job is skipped: the agent's own nudges
+// at 1, 3 and 7 days replace it (plan D18).
 cron.schedule(
   "30 10 * * *",
   () =>
-    runRegistrationFollowups().catch((err) => {
+    (regAgentEnabled() ? Promise.resolve(logger.log("Registration follow-up skipped: AI registration agent is on")) : runRegistrationFollowups()).catch((err) => {
       logger.error("Registration follow-up failed:", err);
     }),
   {
@@ -209,6 +222,23 @@ cron.schedule(
     noOverlap: true,
   },
 );
+
+// Every 30 minutes, 8 AM - 8:30 PM IST: AI registration reminders (1, 3, 7 days of silence), rejected
+// document and agreement-ready messages, app registrants included (regAgent.nudges.ts). Each send runs
+// in the chat's queue, so it never crosses a live reply. Needs REG_AGENT_ENABLED=1; CRON_ENABLED=false
+// turns it off.
+if (process.env.CRON_ENABLED !== "false") {
+  cron.schedule(
+    "*/30 8-20 * * *",
+    () => {
+      if (!regAgentEnabled()) return;
+      return runRegNudges((chat_id, job) => runScheduledAgent(chat_id, job)).catch((err) => {
+        logger.error("Registration nudges failed:", err);
+      });
+    },
+    { timezone: "Asia/Kolkata", name: "AI registration nudges", noOverlap: true },
+  );
+}
 
 // Monday 9:30 AM IST: welfare check-in with caregivers whose last
 // conversation was over a week ago. Caregivers who have not replied for 3
@@ -285,6 +315,38 @@ if (process.env.CRON_ENABLED !== "false") {
   });
 }
 
+// Every 30 minutes, 9:30 AM - 6:30 PM IST: care plan checks (hp-backend app/pcp-outreach). Starts the
+// care_plan_check agent for each due check and the one 24 h reminder; hp-backend also returns nothing
+// outside 9 AM - 7 PM IST or once the outreach share of the AI review budget is used.
+// PLAN_CHECK_ENABLED=true turns it on; PLAN_CHECK_SEND=on really sends (else a dry run that logs the
+// questions). CRON_ENABLED=false turns it off.
+if (process.env.CRON_ENABLED !== "false") {
+  cron.schedule(
+    "0,30 9-18 * * *",
+    () =>
+      runPlanChecks(async (chat_id, agent_key, trigger) =>
+        runScheduledAgent(chat_id, (id) => lcAgent(id, agent_key, trigger)),
+      ).catch((err) => logger.error("Care plan check run failed:", err)),
+    { timezone: "Asia/Kolkata", name: "Care plan check", noOverlap: true },
+  );
+}
+
+// Every 30 minutes, 9:15 AM - 6:45 PM IST: AI coach sessions (hp-backend app/coach, risk phase 5). Starts the
+// caregiver_coach agent for each session due now (at most one per caregiver a day); hp-backend returns
+// nothing outside 9 AM - 7 PM IST or once the coach share of the AI review budget is used.
+// COACH_ENABLED=true turns it on; COACH_SEND=on really sends (else a dry run that logs each session).
+// CRON_ENABLED=false turns it off.
+if (process.env.CRON_ENABLED !== "false") {
+  cron.schedule(
+    "15,45 9-18 * * *",
+    () =>
+      runCoachSessions(async (chat_id, agent_key, trigger) =>
+        runScheduledAgent(chat_id, (id) => lcAgent(id, agent_key, trigger)),
+      ).catch((err) => logger.error("Coach run failed:", err)),
+    { timezone: "Asia/Kolkata", name: "AI coach", noOverlap: true },
+  );
+}
+
 // The WhatsApp service sends INTERNAL_API_TOKEN with each event it forwards.
 function isFromWhatsappService(token: string | undefined) {
   const expected = process.env.INTERNAL_API_TOKEN;
@@ -325,7 +387,13 @@ export async function madhavi_server(app: Express) {
     scheduleAgentRun(key, async () => {
       const msg = latestTriage.get(key);
       latestTriage.delete(key);
-      if (msg) await runTriage(msg);
+      if (!msg) return;
+      // Step 9: a caregiver still registering who writes in app chat → the registration agent (same
+      // conversation as WhatsApp). A support question it hands back ("SUPPORT") goes to triage as before.
+      if (msg.channel === "app_chat" && (await shouldRouteAppChatToRegAgent(msg).catch(() => false))) {
+        if ((await runRegAgentForAppChat(msg)) === "DONE") return;
+      }
+      await runTriage(msg);
     });
   };
 
@@ -370,6 +438,10 @@ export async function madhavi_server(app: Express) {
       text: p.text == null ? null : String(p.text),
       media_type: p.media_type ?? "text",
       sender: p.sender ?? null,
+      // app chat photo / PDF (step 9): ids only; the bytes are fetched when checked
+      attachments: Array.isArray(p.attachments)
+        ? p.attachments.slice(0, 1).map((a: any) => ({ id: Number(a?.id) || 0, kind: String(a?.kind || ""), mime: a?.mime ? String(a.mime) : null })).filter((a: any) => a.id > 0)
+        : [],
     });
     // live: Madhavi will really answer this chat, so hp-backend may show "Madhavi is typing…" at once.
     return res.status(202).json({ queued: true, live: triageEnabled() && !triageDryRun() });
@@ -427,6 +499,28 @@ export async function madhavi_server(app: Express) {
     ) {
       // The WhatsApp chat id (the caregiver's WhatsApp number)
       const chat_id = String(body.chat.chat_id);
+
+      // AI registration agent (REG_AGENT_ENABLED=1): new applicants (unknown numbers) and caregivers still
+      // registering or waiting to sign go to it. hp-backend decides (read-only /route); Bench / Working
+      // caregivers, clients and staff, or any lookup failure, carry on the old way below.
+      // A reference / family member answering a confirmation (D22) is handled first, message by message.
+      const reg_route = body.message?.from_me ? null
+        : await regRouteFor(String(body.chat.phone), body.message?.text ?? null).catch(() => null);
+      if (reg_route === "CONTACT") {
+        const reg_phone = String(body.chat.phone);
+        const reg_text = String(body.message?.text || "");
+        // Every message counts (an answer each), so no debounce: runContactReply queues them per chat.
+        void runContactReply(chat_id, reg_phone, reg_text);
+        res.sendStatus(200);
+        return;
+      }
+      if (reg_route === "REG") {
+        const reg_phone = String(body.chat.phone);
+        scheduleAgentRun(chat_id, () => runRegAgentForChat(chat_id, reg_phone), REG_AGENT_DEBOUNCE_MS);
+        res.sendStatus(200);
+        return;
+      }
+
       const is_chat_exists = await findCMChatForWhatsappMessage(
         chat_id,
         String(body.chat.phone),
@@ -452,6 +546,12 @@ export async function madhavi_server(app: Express) {
             async (id) => {
               if (await handleInboundOptOut({ chat_id: id, hp_unique_id, phone }))
                 return;
+              // An unfinished care plan check: its agent takes the reply (it hands anything else to the team).
+              const planCheck = await planCheckAgentFor(hp_unique_id, phone).catch(() => null);
+              if (planCheck) return lcAgent(id, planCheck, "caregiver_message");
+              // Today's unfinished coach session (lesson / quiz / settle-in check): the coach agent takes the reply.
+              const coach = await coachAgentFor(hp_unique_id, phone).catch(() => null);
+              if (coach) return lcAgent(id, coach, "caregiver_message");
               return multiAgentRouter(id);
             },
             CAREGIVER_REPLY_DEBOUNCE_MS,

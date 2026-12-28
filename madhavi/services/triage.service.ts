@@ -20,7 +20,7 @@ import {
   type TriageChannel, type SenderType, type Classification, type RouteDecision, type LeadOwner,
 } from "./triage.rules";
 import {
-  identifyPhone, getConversation, getChatState, postLeadNote, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket, actionCard,
+  identifyPhone, getConversation, getChatState, postLeadNote, lookupFacts, sendReply, closeConversation, setTyping, getClientGroups, postToGroup, raiseTicket, actionCard, alertCareManager,
   type IdentityMatch, type ConversationContext,
 } from "./triage.backends";
 import { classifyMessage, draftAnswer, type Usage } from "./triage.ai";
@@ -39,6 +39,8 @@ export interface TriageInbound {
   media_type?: string | null;
   // in-app chat: identity from the verified app login
   sender?: { type: "client" | "caregiver"; user_id?: number | null; hp_unique_id?: string | number | null } | null;
+  // app chat photo / PDF (step 9): the registration agent checks it as a document
+  attachments?: { id: number; kind: string; mime: string | null }[];
   // client group: the client account the group belongs to
   group_client_user_id?: number | null;
 }
@@ -99,7 +101,7 @@ const aiFailure = (err: any): string => {
 
 async function notifyTeam(
   p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null,
-  ticketLine: string | null = null, extra: { advisor?: boolean; nudgeLine?: string | null; notice?: string | null } = {},
+  ticketLine: string | null = null, extra: { advisor?: boolean; nudgeLine?: string | null; notice?: string | null; cmLine?: string | null } = {},
 ) {
   const icon = d.urgent ? ":rotating_light:" : extra.nudgeLine ? ":warning:" : ":speech_balloon:";
   const where = CHANNEL_LABEL[p.channel];
@@ -108,6 +110,7 @@ async function notifyTeam(
     `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerLine(ownerName, extra.advisor)}`,
     `*Message:* ${String(p.text || `[${p.media_type || "media"}]`).slice(0, 600)}`,
     c.summary ? `*Summary:* ${c.summary}` : null,
+    extra.cmLine ?? null,
     extra.nudgeLine ?? null,
     extra.notice ? `*Team notice shown:* ${extra.notice}` : null,
     ticketLine,
@@ -448,13 +451,36 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
     let ackedAt: Date | null = null;
     let sentText: string | null = null;
     let nudgeLine: string | null = null;
+    // 5a. emergency: DM their Care Manager FIRST, so the reply only says "informed your Care Manager" when
+    //     that really happened (user decision 2026-12-26). The urgent channel post below happens either way.
+    let cmReached = false;
+    let cmLine: string | null = null;
+    if (d.urgent && !d.silent) {
+      const target = who.type === "caregiver" && who.hpUniqueId ? { hpUniqueId: who.hpUniqueId }
+        : (who.type === "client" || who.type === "patient") && who.clientUserId ? { clientUserId: who.clientUserId } : null;
+      if (!target) cmLine = ":x: *Care Manager NOT messaged:* the sender is not linked to a client or caregiver record. Someone here must call them now.";
+      else if (dryRun()) cmLine = "_Dry run: would message their Care Manager directly._";
+      else {
+        const a = await alertCareManager({
+          ...target, where: `${CHANNEL_LABEL[p.channel]} #${p.conversation_ref}`,
+          from: `${who.name || p.profile_name || "unknown"} (${who.type})`,
+          message: String(p.text || `[${p.media_type || "media"}]`), summary: c.summary ?? null,
+        });
+        cmReached = a.sent;
+        cmLine = a.sent
+          ? `:white_check_mark: *Care Manager messaged directly:* ${a.cm_name || "yes"}`
+          : `:x: *Care Manager NOT messaged${a.cm_name ? ` (${a.cm_name})` : ""}:* ${a.reason || "unknown reason"}. Someone here must call them now.`;
+        if (!a.sent) logger.error(`[triage] CM alert not sent for ${p.channel}#${p.conversation_ref}: ${a.reason}`);
+      }
+      await updateTriageItem(itemId, { route_reason: `${d.reason}; CM ${cmReached ? "messaged" : "not messaged"}` });
+    }
     if (!d.silent && d.ack) {
       if (d.urgent || shouldAck(ackCooldownApplies(c.topic) ? await lastAckAt(p.channel, p.conversation_ref, c.topic) : null, now)) {
         // Madhavi's own words for this message when they are safe to send; emergencies and anything the
         // model could not word safely keep the fixed line (ackText), which promises only what code does.
         // Ops' notice for the topic goes under it, as they wrote it.
         const ownWords = !d.urgent && !c.restricted ? safeHandoffReply(c.handoff_reply) : null;
-        const ack = withNotice(ownWords ?? ackText(c.language, now, d.urgent), notice);
+        const ack = withNotice(ownWords ?? ackText(c.language, now, d.urgent, cmReached), notice);
         const r = await send(ack, true);
         if (r.ok && !r.stale) { ackedAt = now; sentText = ack; }
         await updateTriageItem(itemId, { reply_text: ack });
@@ -499,7 +525,7 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
         conversationRef: p.conversation_ref, topic: c.topic, severity: c.severity,
         message: String(p.text || `[${p.media_type || "media"}]`), summary: c.summary, madhaviSaid: sentText, owner: advisor, answered: false,
       })) : false;
-      if (!toAdvisor || d.urgent) await notifyTeam(p, who, c, d, ownerName, ticketLine, { advisor: !!advisor, nudgeLine, notice: sentText ? notice : null });
+      if (!toAdvisor || d.urgent) await notifyTeam(p, who, c, d, ownerName, ticketLine, { advisor: !!advisor, nudgeLine, notice: sentText ? notice : null, cmLine });
     }
     await updateTriageItem(itemId, {
       status: dryRun() ? "dry_run" : "handed_off", owner_name: ownerName, owner_emp_id: advisor ? advisor.det_id : null,

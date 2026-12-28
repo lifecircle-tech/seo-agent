@@ -415,6 +415,16 @@ const URGENT_ACK_TEXT: Record<string, string> = {
   te: "మీ సందేశం అందింది, మీ కేర్ మేనేజర్‌కు వెంటనే తెలియజేశాము. వారు త్వరలో మిమ్మల్ని సంప్రదిస్తారు.",
 };
 
+// Emergency when the Care Manager could NOT be messaged directly (no CM on record, no Slack account, send
+// failed, dry run): the urgent Slack channel still has it, so Madhavi promises the care team, not the CM
+// (user decision 2026-12-26: the words must match what the code did).
+const URGENT_TEAM_ACK_TEXT: Record<string, string> = {
+  en: "We have received your message and alerted our care team right away. They will contact you shortly.",
+  hi: "हमें आपका संदेश मिल गया है और हमारी केयर टीम को तुरंत सूचित कर दिया गया है। वे जल्द ही आपसे संपर्क करेंगे।",
+  hinglish: "Humein aapka message mil gaya hai aur humari care team ko turant bata diya gaya hai. Woh jald hi aapse sampark karenge.",
+  te: "మీ సందేశం అందింది, మా కేర్ టీమ్‌కు వెంటనే తెలియజేశాము. వారు త్వరలో మిమ్మల్ని సంప్రదిస్తారు.",
+};
+
 function langKey(language?: string): string {
   const l = (language || "en").toLowerCase();
   // "te-latn" etc.: the person types in English letters, so the fixed lines go in English, not Telugu script.
@@ -426,9 +436,11 @@ function langKey(language?: string): string {
 }
 
 /** Generic acknowledgement. Languages outside the table fall back to English. */
-export function ackText(language: string | undefined, now: Date, urgent = false): string {
+/** cmReached: the emergency DM really went to their Care Manager (urgent only). Default false: never
+ *  promise the CM unless the caller knows. */
+export function ackText(language: string | undefined, now: Date, urgent = false, cmReached = false): string {
   const key = langKey(language);
-  if (urgent) return URGENT_ACK_TEXT[key];
+  if (urgent) return cmReached ? URGENT_ACK_TEXT[key] : URGENT_TEAM_ACK_TEXT[key];
   // Emergencies are alerted round the clock; others wait for office hours.
   return isAfterHours(now) ? ACK_TEXT[key].night : ACK_TEXT[key].day;
 }
