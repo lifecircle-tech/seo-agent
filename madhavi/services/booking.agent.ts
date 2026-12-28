@@ -12,7 +12,7 @@ import { recordAiUsage } from "../../ai-usage";
 import { bookingCities, bookingServices, bookingConditions, bookingClient, bookingCheck, bookingCheckRequest } from "./triage.backends";
 import {
   MAX_TOOL_ROUNDS, HANDOFF_REASONS, STOP_REASONS, PICK_WHATS, SERVICE_SHIFTS, SERVICE_GENDERS, transcriptMessages, toolResultText,
-  draftFromInput, requestDraftFromInput, pickCard, servicePickCard, datePickCard, type PickWhat, type Turn, type HandoffReason, type StopReason, type AgentAllow,
+  draftFromInput, requestDraftFromInput, pickCard, servicePickCard, careTypeStep, datePickCard, type PickWhat, type Turn, type HandoffReason, type StopReason, type AgentAllow,
 } from "./booking.rules";
 import type { Usage } from "./triage.ai";
 
@@ -29,10 +29,11 @@ How a booking works
 2. Look things up with the tools. Never guess an id, a service, a rate or a date: every id you use comes from a tool result in this conversation.
    - my_seniors_and_addresses: the client's seniors, saved addresses and any booking request still waiting. Call it at the start of a booking chat.
    - show_picker: lets the client TAP instead of typing. For each thing you still need, call it instead of asking them to type or listing the choices yourself, one picker per message, in this order:
-     what = senior (their seniors; Add opens the app's senior form in the chat), what = address (their saved addresses; Add opens the address form), what = service (the rate card of the address's city: city_id, and category nursing / caregiving, or both when they have not said; shift and gender only when the client said them, else null), what = start_date, then what = end_date (with the chosen start_date; they can tap "Not sure yet", which means an open-ended service).
+     what = senior (their seniors; Add opens the app's senior form in the chat), what = address (their saved addresses; Add opens the address form), what = care_type (Nursing or Caregiving, in the address's city: city_id), what = service (that kind's services in the address's city: city_id and category nursing or caregiving; shift and gender only when the client said them, else null), what = start_date, then what = end_date (with the chosen start_date; they can tap "Not sure yet", which means an open-ended service).
+     Nursing and Caregiving are always a separate question, before the services: show what = care_type unless the client clearly asked for one kind ("a nurse", "nursing care" → nursing; "a caregiver", "an attendant", "a caretaker", "ayah" → caregiving). "A caregiver or a nurse", "someone to look after her" or nothing said → what = care_type.
      Skip a picker only when the client already said it clearly (for example "for my mother" and only one of their seniors is their mother; "a night nurse" with one night nursing service; "from Monday"): use that and say so.
-     Each tap comes back as their message: "For <name>", "At <address>", "<service> · <shift> · <gender>", "Start on <date>", "Till <date>" or "Not sure of the end date yet", and "I added a new senior: <name>" / "I added a new address: <address>" (then call my_seniors_and_addresses again for its id). The [cards shown …] note in your earlier message has the ids.
-   - list_cities, then list_services for the city of the chosen address (match the address's city to a city name). Choose the service that fits what they described. Care types: Live-In = the caregiver stays with the senior (24 hours); Live-Out-Day = a day shift; Live-Out-Night = a night shift. Some services name the caregiver's gender. If more than one service fits, show_picker with what = service (do not list them yourself).
+     Each tap comes back as their message: "For <name>", "At <address>", "Nursing" or "Caregiving" (maybe in their language), "<service> · <shift> · <gender>", "Start on <date>", "Till <date>" or "Not sure of the end date yet", and "I added a new senior: <name>" / "I added a new address: <address>" (then call my_seniors_and_addresses again for its id). The [cards shown …] note in your earlier message has the ids.
+   - list_cities, then list_services for the city of the chosen address (match the address's city to a city name). Choose the service that fits what they described. Shifts: Live-In = the caregiver stays with the senior (24 hours); Live-Out-Day = a day shift; Live-Out-Night = a night shift. Some services name the caregiver's gender. If more than one service fits, show_picker with what = service (do not list them yourself).
    - health_conditions: the conditions the booking form offers. Map what they told you to these ids; anything else goes in other_conditions, in their words.
 3. Once you have the service, city, senior, address and start date, call propose_booking. Our server checks it and returns either problems (fix them: ask the client, or choose again) or the card. The card appears under your reply with a "Review & book" button: the client checks the app's booking form and sends the request themselves.
 4. After a card, write one or two sentences: these are the details, and they can tap Review & book to check and send the request; our team confirms it after that. Do not repeat the details, the card shows them. If they want a change, call propose_booking again with the change.
@@ -59,7 +60,8 @@ Rules
 
 /** list_services' / the service picker's categories → the rate card's category id (both = Nursing + Caregiving). */
 const CATEGORY_IDS: Record<string, number | null> = { nursing: 1, caregiving: 2, both: null, equipment: 3, consultation: 4, therapy: 5, diagnostics: 6 };
-const PICK_CATEGORIES = Object.keys(CATEGORY_IDS);
+/** The service picker's categories: one kind at a time ("both" is the care_type picker's question). */
+const PICK_CATEGORIES = Object.keys(CATEGORY_IDS).filter((k) => k !== "both");
 
 const empty = { type: "object" as const, properties: {}, required: [] as string[], additionalProperties: false };
 const nullable = (t: "string" | "integer") => ({ anyOf: [{ type: t }, { type: "null" }] });
@@ -90,13 +92,13 @@ export const BOOKING_TOOLS: BetaTool[] = [
   },
   {
     name: "show_picker",
-    description: "Show cards the client taps instead of typing: their seniors, their saved addresses (both with an Add button that opens the app's own form in the chat), one city's services, or the start / end date. The cards appear under your reply; ask one short question and do not list the choices. Fields a kind does not use are null (for_request false).",
+    description: "Show cards the client taps instead of typing: their seniors, their saved addresses (both with an Add button that opens the app's own form in the chat), Nursing or Caregiving (care_type), one kind's services in a city, or the start / end date. The cards appear under your reply; ask one short question and do not list the choices. Fields a kind does not use are null (for_request false).",
     input_schema: {
       type: "object",
       properties: {
         what: { type: "string", enum: [...PICK_WHATS] },
-        city_id: { ...nullable("integer"), description: "service: the city of the chosen address, from list_cities." },
-        category: { anyOf: [{ type: "string", enum: [...PICK_CATEGORIES] }, { type: "null" }], description: "service: nursing, caregiving, both (not said yet), or a service request's kind." },
+        city_id: { ...nullable("integer"), description: "care_type / service: the city of the chosen address, from list_cities." },
+        category: { anyOf: [{ type: "string", enum: [...PICK_CATEGORIES] }, { type: "null" }], description: "service: nursing or caregiving (not said yet: show care_type first), or a service request's kind." },
         shift: { anyOf: [{ type: "string", enum: [...SERVICE_SHIFTS] }, { type: "null" }], description: "service: only the shift the client asked for (live_in = 24 hours)." },
         gender: { anyOf: [{ type: "string", enum: [...SERVICE_GENDERS] }, { type: "null" }], description: "service: only a caregiver gender the client asked for." },
         for_request: { type: "boolean", description: "start_date / end_date: true for a service request (equipment, consultation, therapy, diagnostics)." },
@@ -198,11 +200,35 @@ export async function runBookingTool(name: string, input: any, userId: number, a
     if (name === "show_picker") {
       const what: PickWhat | null = (PICK_WHATS as readonly string[]).includes(input?.what) ? input.what : null;
       if (!what) return { ...fail(`what must be one of ${PICK_WHATS.join(", ")}`), card: null };
-      if (what === "service") {
+      if (what === "care_type" || what === "service") {
         const cityId = Number(input?.city_id);
         if (!Number.isInteger(cityId) || cityId <= 0) return { ...fail("city_id must be the address's city_id from list_cities"), card: null };
-        if (typeof input?.category !== "string" || !Object.hasOwn(CATEGORY_IDS, input.category)) return { ...fail(`category must be one of ${PICK_CATEGORIES.join(", ")}`), card: null };
-        const cat = CATEGORY_IDS[input.category];
+        let category: unknown = input?.category;
+        let onlyKind: string | null = null;
+        // Nursing or Caregiving not chosen yet: ask that first, on its own card.
+        if (what === "care_type" || category === "both" || category === null || category === undefined) {
+          const r = await bookingServices(cityId, null);
+          if (!r.ok) return { ...fail(r.message), card: null };
+          const step = careTypeStep(r.data?.services);
+          if (step.step === "none") {
+            return { content: toolResultText({ ok: true, shown: [], next: "Nothing on the rate card here: hand_off_to_team with not_available." }), card: null };
+          }
+          if (step.step === "pick") {
+            const options = step.card.options as { title: string; subtitle: string }[];
+            return {
+              content: toolResultText({
+                ok: true,
+                shown: options.map((o, i) => ({ category: step.kinds[i], name: o.title, from: o.subtitle.replace(/^From /, "") || null })),
+                next: "The Nursing / Caregiving cards appear under your reply. Ask one short question (which type of care is needed); do not list them. Their tap comes back as their message: then show_picker with what = service and that category.",
+              }),
+              card: { card: step.card, text: step.text },
+            };
+          }
+          category = step.kind; // only one kind is sold in this city: its services straight away
+          onlyKind = step.kind;
+        }
+        if (typeof category !== "string" || !Object.hasOwn(CATEGORY_IDS, category) || category === "both") return { ...fail(`category must be one of ${PICK_CATEGORIES.join(", ")}`), card: null };
+        const cat = CATEGORY_IDS[category];
         const r = await bookingServices(cityId, cat);
         if (!r.ok) return { ...fail(r.message), card: null };
         const pick = servicePickCard(r.data?.services, {
@@ -214,6 +240,7 @@ export async function runBookingTool(name: string, input: any, userId: number, a
         return {
           content: toolResultText({
             ok: true,
+            ...(onlyKind ? { only: `${onlyKind} is the only kind of care booked in this city` } : {}),
             shown: options.map((o) => ({ service_city_id: o.id, name: [o.group, o.title].filter(Boolean).join(" · "), rate: o.subtitle || null })),
             next: options.length
               ? "The service cards appear under your reply. Ask one short question; do not list them. Their tap comes back as their message."

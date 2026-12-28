@@ -53,6 +53,7 @@ function cardNote(card: Record<string, unknown>): string {
   if (isPickCard(card)) {
     if (card.what === "start_date" || card.what === "end_date") return `[cards shown to pick the ${String(card.what)}: any day from ${String(card.min)} to ${String(card.max)}]`;
     const options = Array.isArray(card.options) ? (card.options as { id: number; title: string; group?: string }[]) : [];
+    if (card.what === "care_type") return `[cards shown to pick the care_type: ${JSON.stringify(options.map((o) => ({ category: o.title.toLowerCase() })))}]`;
     const key = card.what === "service" ? "service_city_id" : "id";
     return `[cards shown to pick a ${String(card.what)}: ${JSON.stringify(options.map((o) => ({ [key]: o.id, name: [o.group, o.title].filter(Boolean).join(" · ") })))}]`;
   }

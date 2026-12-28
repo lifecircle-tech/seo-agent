@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   bookingAgentOn, canBook, pendingUserText, transcriptMessages, appendTurns, safeBookingReply, cardMessageText,
   fixedLine, toolResultText, draftFromInput, requestDraftFromInput, draftButton, TRANSCRIPT_KEEP, MAX_TOOL_ROUNDS,
-  pickCard, pickMessageText, isPickCard, PICK_MAX, servicePickCard, datePickCard, rateLabel, careTypeLabel, istDay, SERVICE_PICK_MAX,
+  pickCard, pickMessageText, isPickCard, PICK_MAX, servicePickCard, datePickCard, rateLabel, careTypeLabel, istDay, SERVICE_PICK_MAX, careTypeStep,
 } from "./booking.rules";
 import { decideRoute, handoffPurpose, buildCapabilities, lookupAudience, TRIAGE_TOPICS, type Classification } from "./triage.rules";
 import { BOOKING_TOOLS } from "./booking.agent";
@@ -206,15 +206,66 @@ test("pickMessageText: Madhavi's words, the list, how to choose", () => {
   assert.match(pickMessageText("Where?", "", "address"), /^Where\?\n\nTap the address below/);
 });
 
-test("the booking tools offer show_picker (all five kinds, strict: every field required) and the prompt says to use it", async () => {
+test("the booking tools offer show_picker (all six kinds, strict: every field required) and the prompt says to use it", async () => {
   const t = BOOKING_TOOLS.find((x) => x.name === "show_picker") as any;
   assert.ok(t);
-  assert.deepEqual(t.input_schema.properties.what.enum, ["senior", "address", "service", "start_date", "end_date"]);
+  assert.deepEqual(t.input_schema.properties.what.enum, ["senior", "address", "care_type", "service", "start_date", "end_date"]);
   assert.deepEqual([...t.input_schema.required].sort(), Object.keys(t.input_schema.properties).sort());
-  assert.deepEqual(t.input_schema.properties.category.anyOf[0].enum, ["nursing", "caregiving", "both", "equipment", "consultation", "therapy", "diagnostics"]);
+  // One kind at a time: "both" is the care_type card's question, not a service list.
+  assert.deepEqual(t.input_schema.properties.category.anyOf[0].enum, ["nursing", "caregiving", "equipment", "consultation", "therapy", "diagnostics"]);
   const { BOOKING_SYSTEM } = await import("./booking.agent");
   assert.match(BOOKING_SYSTEM, /show_picker/);
+  assert.match(BOOKING_SYSTEM, /Nursing and Caregiving are always a separate question/);
+  assert.doesNotMatch(BOOKING_SYSTEM, /or both when they have not said/);
   assert.doesNotMatch(BOOKING_SYSTEM, /must be added in the app first/);
+  // list_services still reads both kinds at once.
+  const ls = BOOKING_TOOLS.find((x) => x.name === "list_services") as any;
+  assert.ok(ls.input_schema.properties.category.enum.includes("both"));
+});
+
+const BOTH_KINDS = [
+  { service_city_id: 7, name: "Nursing", category_id: 1, care_type: "Live-In", caregiver_gender: "Female", rate: 3000, unit: "PERDAY" },
+  { service_city_id: 11, name: "Nursing", category_id: 1, care_type: "Live-Out-Night", caregiver_gender: "Female", rate: 2700, unit: "PERDAY" },
+  { service_city_id: 1, name: "Caregiving", category_id: 2, care_type: "Live-In", caregiver_gender: "Female", rate: 1200, unit: "PERDAY" },
+  { service_city_id: 104, name: "Caregiving (Premium)", category_id: 2, care_type: "Live-In", caregiver_gender: "Male", rate: 1800, unit: "PERDAY" },
+  { service_city_id: 0, name: "No id", category_id: 2, rate: 1, unit: "PERDAY" },
+];
+
+test("careTypeStep: both kinds sold → the Nursing / Caregiving card, each with what it is and its lowest rate", () => {
+  const r = careTypeStep(BOTH_KINDS);
+  assert.equal(r.step, "pick");
+  if (r.step !== "pick") return;
+  assert.deepEqual(r.kinds, ["nursing", "caregiving"]);
+  assert.deepEqual(r.card, {
+    type: "pick", v: 1, what: "care_type", add: false,
+    options: [
+      { id: 1, title: "Nursing", subtitle: "From ₹2,700 per day", detail: "Injections, dressings and catheter care by trained nurses." },
+      { id: 2, title: "Caregiving", subtitle: "From ₹1,200 per day", detail: "Live-in or 10-hour help with bathing, meals and walking." },
+    ],
+  });
+  assert.equal(r.text, "1. Nursing — from ₹2,700 per day\n2. Caregiving — from ₹1,200 per day");
+  assert.equal(isPickCard(r.card), true);
+});
+
+test("careTypeStep: one kind sold → straight to its services; none → nothing; mixed units → no 'from' price", () => {
+  assert.deepEqual(careTypeStep(BOTH_KINDS.filter((s) => s.category_id === 2)), { step: "one", kind: "caregiving" });
+  assert.deepEqual(careTypeStep(BOTH_KINDS.filter((s) => s.category_id === 1)), { step: "one", kind: "nursing" });
+  assert.deepEqual(careTypeStep([]), { step: "none" });
+  assert.deepEqual(careTypeStep(null), { step: "none" });
+  // Equipment etc. (category 3+) never count as a kind of booking.
+  assert.deepEqual(careTypeStep([{ service_city_id: 50, name: "Wheelchair", category_id: 3, rate: 500, unit: "PERMONTH" }]), { step: "none" });
+  const mixed = careTypeStep([...BOTH_KINDS, { service_city_id: 9, name: "Nursing", category_id: 1, care_type: "Live-In", rate: 400, unit: "PERHOUR" }]);
+  assert.equal(mixed.step, "pick");
+  if (mixed.step !== "pick") return;
+  const nursing = (mixed.card.options as any[])[0];
+  assert.equal(nursing.subtitle, "", "₹400 per hour is not 'from' a per-day rate");
+  assert.match(mixed.text, /^1\. Nursing\n2\. Caregiving — from ₹1,200 per day$/);
+});
+
+test("care_type: its fixed line and how-to line", () => {
+  assert.equal(fixedLine("pick_care_type", "Sindhu"), "Hi Sindhu, which type of care is needed: nursing or caregiving?");
+  assert.equal(pickMessageText("Which type of care?", "1. Nursing\n2. Caregiving", "care_type"),
+    "Which type of care?\n\n1. Nursing\n2. Caregiving\n\nTap Nursing or Caregiving below.");
 });
 
 const RATE_CARD = [
