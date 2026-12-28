@@ -96,12 +96,166 @@ export function draftButton(card: Record<string, unknown> | null | undefined): s
 }
 
 /** Fixed lines (the model could not word it safely, or there is nothing it may say). */
-export function fixedLine(kind: "handoff" | "not_ready" | "card", firstName: string | null): string {
+export function fixedLine(kind: "handoff" | "not_ready" | "card" | `pick_${PickWhat}`, firstName: string | null): string {
   const hi = firstName ? `Hi ${firstName}, ` : "";
   if (kind === "handoff") return `${hi}our team will call you to help with this booking.`;
   if (kind === "not_ready") return `${hi}no problem. Whenever you are ready, just tell me what care you need and I will help you book it.`;
+  if (kind === "pick_senior") return `${hi}who is the care for?`;
+  if (kind === "pick_address") return `${hi}where is the care needed?`;
+  if (kind === "pick_service") return `${hi}which care would you like?`;
+  if (kind === "pick_start_date") return `${hi}from which day do you need the care?`;
+  if (kind === "pick_end_date") return `${hi}till when do you need it?`;
   return `${hi}here are the booking details.`;
 }
+
+// ── Picker cards ────────────────────────────────────────────────────────────
+// Instead of asking the client to type, Madhavi shows cards to tap, one kind per message:
+//   senior / address: the app login's own records (my_seniors_and_addresses), with Add, which opens the
+//     app's own senior / address form in the chat (the app then sends "I added a new senior: <name>");
+//   service: the rate card of one city (list_services), grouped by service name, with the rate;
+//   start_date / end_date: the days the server's /booking/check accepts; the app draws the days and a
+//     calendar, and for the end "Not sure yet", 1 month, 3 months.
+// A tap is sent as the client's message ("For Leela", "At Home · Banjara Hills", "Nursing · Night shift ·
+// Female", "Start on Tue, 29 Dec 2026", "Till Mon, 28 Jan 2027", "Not sure of the end date yet").
+
+export const PICK_WHATS = ["senior", "address", "service", "start_date", "end_date"] as const;
+export type PickWhat = (typeof PICK_WHATS)[number];
+/** At most this many options on one card (the add button is always there). */
+export const PICK_MAX = 12;
+/** A city's whole Nursing + Caregiving rate card fits (6 + 12 today). */
+export const SERVICE_PICK_MAX = 24;
+export interface PickOption { id: number; title: string; subtitle: string; group?: string }
+
+const clean = (v: unknown) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim());
+
+/** The picker card for my_seniors_and_addresses' data, and its plain-text list for apps without cards. Pure. */
+export function pickCard(what: PickWhat, facts: any): { card: Record<string, unknown>; text: string } {
+  const rows: any[] = Array.isArray(what === "senior" ? facts?.seniors : facts?.addresses)
+    ? (what === "senior" ? facts.seniors : facts.addresses) : [];
+  const options: PickOption[] = [];
+  for (const r of rows) {
+    const id = Number(r?.id);
+    const title = clean(what === "senior" ? r?.name : r?.label).slice(0, 80);
+    if (!Number.isInteger(id) || id <= 0 || !title || options.some((o) => o.id === id)) continue;
+    const age = Number(r?.age);
+    const subtitle = what === "senior"
+      ? [age > 0 && age < 130 ? `${age} yrs` : "", clean(r?.gender), clean(r?.relation)].filter(Boolean).join(" · ")
+      : [clean(r?.pincode)].filter(Boolean).join("");
+    options.push({ id, title, subtitle: subtitle.slice(0, 80) });
+    if (options.length >= PICK_MAX) break;
+  }
+  const text = options.length
+    ? options.map((o, i) => `${i + 1}. ${o.title}${o.subtitle ? ` (${o.subtitle})` : ""}`).join("\n")
+    : what === "senior" ? "No seniors are saved yet." : "No addresses are saved yet.";
+  return { card: { type: "pick", v: 1, what, options, add: true }, text };
+}
+
+const SHIFTS: Record<string, string> = { "live-in": "Live-in (24 hours)", "live-out-day": "Day shift", "live-out-night": "Night shift" };
+/** "Live-Out-Night" → "Night shift". Pure. */
+export function careTypeLabel(v: unknown): string {
+  return SHIFTS[clean(v).toLowerCase()] ?? clean(v);
+}
+
+const UNITS: Record<string, string> = { perday: "per day", perhour: "per hour", pervisit: "per visit", permonth: "per month", persession: "per session" };
+/** 1200, "PERDAY" → "₹1,200 per day"; "" when there is no rate. Pure. */
+export function rateLabel(rate: unknown, unit: unknown): string {
+  const n = Number(rate);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const key = clean(unit).toLowerCase().replace(/[^a-z]/g, "");
+  const u = UNITS[key] ?? clean(unit).toLowerCase();
+  return `₹${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(n)}${u ? ` ${u}` : ""}`;
+}
+
+export const SERVICE_SHIFTS = ["live_in", "day", "night"] as const;
+export const SERVICE_GENDERS = ["female", "male"] as const;
+export interface ServiceFilter {
+  shift: (typeof SERVICE_SHIFTS)[number] | null;
+  gender: (typeof SERVICE_GENDERS)[number] | null;
+  /** A service request (equipment, consultation, therapy, diagnostics): no rate, our team shares the price. */
+  request: boolean;
+}
+const SHIFT_KEYS = { live_in: "live-in", day: "live-out-day", night: "live-out-night" } as const;
+
+/**
+ * The service picker from list_services' services. The shift / gender the client already gave narrow it;
+ * a filter that leaves nothing shows the whole list (the client then chooses). Pure.
+ */
+export function servicePickCard(services: unknown, f: ServiceFilter): { card: Record<string, unknown>; text: string } {
+  const rows: any[] = Array.isArray(services) ? services : [];
+  const want = (s: any) =>
+    (!f.shift || clean(s?.care_type).toLowerCase() === SHIFT_KEYS[f.shift]) &&
+    (!f.gender || clean(s?.caregiver_gender).toLowerCase() === f.gender);
+  const narrowed = rows.filter(want);
+  const options: PickOption[] = [];
+  for (const s of narrowed.length ? narrowed : rows) {
+    const id = Number(s?.service_city_id);
+    const name = clean(s?.name).slice(0, 60);
+    if (!Number.isInteger(id) || id <= 0 || !name || options.some((o) => o.id === id)) continue;
+    const kind = [careTypeLabel(s?.care_type), clean(s?.caregiver_gender)].filter(Boolean).join(" · ");
+    options.push({
+      id,
+      group: kind ? name : "",
+      title: kind || name,
+      subtitle: f.request ? clean(s?.description).slice(0, 80) : rateLabel(s?.rate, s?.unit),
+    });
+    if (options.length >= SERVICE_PICK_MAX) break;
+  }
+  const text = options.length
+    ? options.map((o, i) => `${i + 1}. ${[o.group, o.title].filter(Boolean).join(" · ")}${o.subtitle && !f.request ? ` — ${o.subtitle}` : ""}`).join("\n")
+    : "No services are on the rate card here.";
+  return { card: { type: "pick", v: 1, what: "service", options, add: false }, text };
+}
+
+/** The days a booking may start in (from tomorrow) and end by; a service request's window (from today). */
+export const BOOKING_START_DAYS = 30;
+export const BOOKING_END_DAYS = 91;
+export const REQUEST_DAYS = 120;
+
+/** IST calendar day, `plusDays` from now: "2026-12-29". Pure. */
+export function istDay(now: Date, plusDays = 0): string {
+  return new Date(now.getTime() + 5.5 * 3600_000 + plusDays * 86_400_000).toISOString().slice(0, 10);
+}
+const isDay = (s: unknown): s is string =>
+  typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const pretty = (s: string) => { const d = new Date(`${s}T00:00:00Z`); return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`; };
+
+/**
+ * The start / end date picker: the days the server's check accepts (booking: start tomorrow … +30 days,
+ * end by +91 days; request: today … +120 days). The end needs the chosen start. Pure.
+ */
+export function datePickCard(
+  what: "start_date" | "end_date",
+  i: { forRequest: boolean; startDate?: string | null; now: Date },
+): { card: Record<string, unknown>; text: string } | { error: string } {
+  if (what === "start_date") {
+    const min = istDay(i.now, i.forRequest ? 0 : 1);
+    const max = istDay(i.now, i.forRequest ? REQUEST_DAYS : BOOKING_START_DAYS);
+    return { card: { type: "pick", v: 1, what, min, max, options: [], add: false }, text: `Any day from ${pretty(min)} to ${pretty(max)}.` };
+  }
+  if (!isDay(i.startDate)) return { error: "start_date (YYYY-MM-DD, the start the client chose) is needed for the end date picker" };
+  const max = istDay(i.now, i.forRequest ? REQUEST_DAYS : BOOKING_END_DAYS);
+  if (i.startDate > max) return { error: `the start date is after the last possible end date (${max})` };
+  return {
+    card: { type: "pick", v: 1, what, min: i.startDate, max, open: true, options: [], add: false },
+    text: `Any day from ${pretty(i.startDate)} to ${pretty(max)}, or not sure yet.`,
+  };
+}
+
+/** The chat message for a picker: Madhavi's words, the list (Slack, push, apps without cards), how to choose. */
+export function pickMessageText(intro: string, listText: string, what: PickWhat): string {
+  const how = ({
+    senior: "Tap the senior below, or “Add a senior” for someone new.",
+    address: "Tap the address below, or “Add an address” for a new one.",
+    service: "Tap the service below.",
+    start_date: "Tap a day below, or the calendar for a later day.",
+    end_date: "Tap “Not sure yet”, a length of time, or the calendar.",
+  } as Record<PickWhat, string>)[what];
+  return [intro.trim(), listText.trim(), how].filter(Boolean).join("\n\n");
+}
+
+/** A picker card (not a draft): it is not the session's card and does not count as one shown. */
+export const isPickCard = (card: Record<string, unknown> | null | undefined): boolean => !!card && card.type === "pick";
 
 export const HANDOFF_REASONS = [
   "client_asked_for_person",

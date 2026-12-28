@@ -135,3 +135,52 @@ test("runBookingTool: a switched-off kind of draft is refused without calling th
   const offB = await runBookingTool("propose_booking", {}, 2452, { booking: false, requests: true });
   assert.equal(offB.isError, true);
 });
+
+test("show_picker: the picker card comes back with the reply; a draft in the same turn wins", async () => {
+  const PICK = { type: "pick", v: 1, what: "senior", options: [{ id: 7, title: "Leela", subtitle: "" }], add: true };
+  const runTool = async (name: string): Promise<ToolOutcome> =>
+    name === "show_picker" ? { content: "{\"ok\":true}", card: { card: PICK, text: "1. Leela" } }
+      : name === "propose_booking" ? { content: "{\"ok\":true}", card: { card: CARD, text: "Night nurse" } }
+        : { content: "{}" };
+
+  const m = script([
+    msg("tool_use", [call("a", "show_picker", { what: "senior" })]),
+    msg("end_turn", [text("Who is the care for?")]),
+  ]);
+  const r = await runBookingTurn({ ...base, create: m.create, runTool });
+  assert.equal(r.kind, "reply");
+  if (r.kind === "reply") {
+    assert.deepEqual(r.card, PICK);
+    assert.equal(r.cardText, "1. Leela");
+    assert.equal(r.text, "Who is the care for?");
+  }
+
+  const m2 = script([
+    msg("tool_use", [call("a", "show_picker", { what: "address" }), call("b", "propose_booking", {})]),
+    msg("end_turn", [text("Here are the details.")]),
+  ]);
+  const r2 = await runBookingTurn({ ...base, create: m2.create, runTool });
+  assert.deepEqual(r2.kind === "reply" && r2.card, CARD);
+});
+
+test("runBookingTool: show_picker refuses anything but senior / address without calling the server", async () => {
+  const { runBookingTool } = await import("./booking.agent");
+  const bad = await runBookingTool("show_picker", { what: "service" }, 2452);
+  assert.equal(bad.isError, true);
+  assert.equal(bad.card, null);
+});
+
+test("runBookingTool: the service picker needs a city and a known category; the end date needs a start", async () => {
+  const { runBookingTool } = await import("./booking.agent");
+  const noCity = await runBookingTool("show_picker", { what: "service", city_id: null, category: "nursing" }, 2452);
+  assert.equal(noCity.isError, true);
+  const badCat = await runBookingTool("show_picker", { what: "service", city_id: 1, category: "toString" }, 2452);
+  assert.equal(badCat.isError, true);
+  assert.match(badCat.content, /category must be one of/);
+  const noStart = await runBookingTool("show_picker", { what: "end_date", for_request: false, start_date: null }, 2452);
+  assert.equal(noStart.isError, true);
+  const start = await runBookingTool("show_picker", { what: "start_date", for_request: false, start_date: null }, 2452);
+  assert.equal(start.isError, undefined);
+  assert.equal(start.card?.card.what, "start_date");
+  assert.match(start.content, /"from":"\d{4}-\d{2}-\d{2}"/);
+});

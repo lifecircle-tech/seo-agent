@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   bookingAgentOn, canBook, pendingUserText, transcriptMessages, appendTurns, safeBookingReply, cardMessageText,
   fixedLine, toolResultText, draftFromInput, requestDraftFromInput, draftButton, TRANSCRIPT_KEEP, MAX_TOOL_ROUNDS,
+  pickCard, pickMessageText, isPickCard, PICK_MAX, servicePickCard, datePickCard, rateLabel, careTypeLabel, istDay, SERVICE_PICK_MAX,
 } from "./booking.rules";
 import { decideRoute, handoffPurpose, buildCapabilities, lookupAudience, TRIAGE_TOPICS, type Classification } from "./triage.rules";
 import { BOOKING_TOOLS } from "./booking.agent";
@@ -79,7 +80,7 @@ test("cardMessageText: Madhavi's words, the details, how to send", () => {
 });
 
 test("fixedLine: no digits, nothing a person did not promise", () => {
-  for (const k of ["handoff", "not_ready", "card"] as const) {
+  for (const k of ["handoff", "not_ready", "card", "pick_senior", "pick_address", "pick_service", "pick_start_date", "pick_end_date"] as const) {
     assert.ok(!/\d/.test(fixedLine(k, "Sindhu")));
     assert.ok(fixedLine(k, "Sindhu").startsWith("Hi Sindhu, "));
     assert.ok(!fixedLine(k, null).startsWith("Hi"));
@@ -160,4 +161,127 @@ test("service requests: the draft from the model's input; the card's button; ext
   assert.ok(names.includes("propose_service_request"));
   const svc = BOOKING_TOOLS.find((t) => t.name === "list_services") as any;
   assert.deepEqual(svc.input_schema.properties.category.enum, ["nursing", "caregiving", "both", "equipment", "consultation", "therapy", "diagnostics"]);
+});
+
+test("pickCard: the client's seniors as tap cards, with an add button", () => {
+  const facts = {
+    seniors: [
+      { id: 7, name: "mrs Leela  Dattareyan", age: 78, gender: "Female", relation: "Mother" },
+      { id: 9, name: "Ravi", age: null, gender: null, relation: null },
+      { id: 0, name: "No id" },
+      { id: 7, name: "Duplicate" },
+      { id: 11, name: "  " },
+    ],
+    addresses: [{ id: 3, label: "Home · Banjara Hills, Hyderabad", pincode: "500034" }],
+  };
+  const s = pickCard("senior", facts);
+  assert.deepEqual(s.card, {
+    type: "pick", v: 1, what: "senior", add: true,
+    options: [{ id: 7, title: "mrs Leela Dattareyan", subtitle: "78 yrs · Female · Mother" }, { id: 9, title: "Ravi", subtitle: "" }],
+  });
+  assert.equal(s.text, "1. mrs Leela Dattareyan (78 yrs · Female · Mother)\n2. Ravi");
+  assert.ok(isPickCard(s.card));
+  assert.ok(!isPickCard({ type: "booking_draft" }) && !isPickCard(null));
+
+  const a = pickCard("address", facts);
+  assert.deepEqual(a.card.options, [{ id: 3, title: "Home · Banjara Hills, Hyderabad", subtitle: "500034" }]);
+  assert.equal(a.card.what, "address");
+});
+
+test("pickCard: nothing saved → only the add button; long lists are capped", () => {
+  const none = pickCard("senior", { seniors: [] });
+  assert.deepEqual(none.card.options, []);
+  assert.equal(none.card.add, true);
+  assert.equal(none.text, "No seniors are saved yet.");
+  assert.equal(pickCard("address", null).text, "No addresses are saved yet.");
+  const many = pickCard("senior", { seniors: Array.from({ length: 30 }, (_, i) => ({ id: i + 1, name: `S${i + 1}` })) });
+  assert.equal((many.card.options as unknown[]).length, PICK_MAX);
+});
+
+test("pickMessageText: Madhavi's words, the list, how to choose", () => {
+  assert.equal(
+    pickMessageText("Who is the care for?", "1. Leela", "senior"),
+    "Who is the care for?\n\n1. Leela\n\nTap the senior below, or “Add a senior” for someone new.",
+  );
+  assert.match(pickMessageText("Where?", "", "address"), /^Where\?\n\nTap the address below/);
+});
+
+test("the booking tools offer show_picker (all five kinds, strict: every field required) and the prompt says to use it", async () => {
+  const t = BOOKING_TOOLS.find((x) => x.name === "show_picker") as any;
+  assert.ok(t);
+  assert.deepEqual(t.input_schema.properties.what.enum, ["senior", "address", "service", "start_date", "end_date"]);
+  assert.deepEqual([...t.input_schema.required].sort(), Object.keys(t.input_schema.properties).sort());
+  assert.deepEqual(t.input_schema.properties.category.anyOf[0].enum, ["nursing", "caregiving", "both", "equipment", "consultation", "therapy", "diagnostics"]);
+  const { BOOKING_SYSTEM } = await import("./booking.agent");
+  assert.match(BOOKING_SYSTEM, /show_picker/);
+  assert.doesNotMatch(BOOKING_SYSTEM, /must be added in the app first/);
+});
+
+const RATE_CARD = [
+  { service_city_id: 7, name: "Nursing", care_type: "Live-In", caregiver_gender: "Female", rate: 3000, unit: "PERDAY" },
+  { service_city_id: 11, name: "Nursing", care_type: "Live-Out-Night", caregiver_gender: "Female", rate: 2700, unit: "PERDAY" },
+  { service_city_id: 12, name: "Nursing", care_type: "Live-Out-Night", caregiver_gender: "Male", rate: 2700, unit: "PERDAY" },
+  { service_city_id: 104, name: "Caregiving (Premium)", care_type: "Live-In", caregiver_gender: "Female", rate: 125000, unit: "PERMONTH" },
+  { service_city_id: 0, name: "No id" },
+];
+
+test("rateLabel / careTypeLabel", () => {
+  assert.equal(rateLabel(1200, "PERDAY"), "₹1,200 per day");
+  assert.equal(rateLabel(125000, "PERMONTH"), "₹1,25,000 per month");
+  assert.equal(rateLabel(0, "PERDAY"), "");
+  assert.equal(rateLabel(null, null), "");
+  assert.equal(careTypeLabel("Live-Out-Night"), "Night shift");
+  assert.equal(careTypeLabel("Live-In"), "Live-in (24 hours)");
+  assert.equal(careTypeLabel("Hourly"), "Hourly");
+});
+
+test("servicePickCard: the rate card as tap cards, grouped by service, with the rate", () => {
+  const all = servicePickCard(RATE_CARD, { shift: null, gender: null, request: false });
+  assert.equal(all.card.what, "service");
+  assert.equal(all.card.add, false);
+  assert.deepEqual((all.card.options as any[])[0], { id: 7, group: "Nursing", title: "Live-in (24 hours) · Female", subtitle: "₹3,000 per day" });
+  assert.equal((all.card.options as any[]).length, 4, "no id → left out");
+  assert.match(all.text, /^1\. Nursing · Live-in \(24 hours\) · Female — ₹3,000 per day/);
+
+  const night = servicePickCard(RATE_CARD, { shift: "night", gender: null, request: false });
+  assert.deepEqual((night.card.options as any[]).map((o) => o.id), [11, 12]);
+  const nightMale = servicePickCard(RATE_CARD, { shift: "night", gender: "male", request: false });
+  assert.deepEqual((nightMale.card.options as any[]).map((o) => o.id), [12]);
+  const none = servicePickCard(RATE_CARD, { shift: "day", gender: null, request: false });
+  assert.equal((none.card.options as any[]).length, 4, "a filter that leaves nothing shows the whole list");
+
+  const many = servicePickCard(Array.from({ length: 40 }, (_, i) => ({ service_city_id: i + 1, name: "Caregiving", care_type: "Live-In", rate: 1 })), { shift: null, gender: null, request: false });
+  assert.equal((many.card.options as any[]).length, SERVICE_PICK_MAX);
+  assert.equal(servicePickCard(null, { shift: null, gender: null, request: false }).text, "No services are on the rate card here.");
+});
+
+test("servicePickCard: a service request shows no price", () => {
+  const r = servicePickCard([{ service_city_id: 103, name: "Wheelchair", care_type: null, caregiver_gender: null, rate: 500, unit: "PERDAY", description: "Foldable" }], { shift: null, gender: null, request: true });
+  assert.deepEqual((r.card.options as any[])[0], { id: 103, group: "", title: "Wheelchair", subtitle: "Foldable" });
+  assert.doesNotMatch(r.text, /₹/);
+});
+
+test("datePickCard: the days the server's check accepts", () => {
+  const now = new Date("2026-12-28T20:00:00Z"); // 01:30 IST on 29 Dec
+  assert.equal(istDay(now), "2026-12-29");
+  const start = datePickCard("start_date", { forRequest: false, now });
+  assert.ok(!("error" in start));
+  if (!("error" in start)) {
+    assert.deepEqual(start.card, { type: "pick", v: 1, what: "start_date", min: "2026-12-30", max: "2027-01-28", options: [], add: false });
+    assert.equal(start.text, "Any day from 30 Dec 2026 to 28 Jan 2027.");
+  }
+  const req = datePickCard("start_date", { forRequest: true, now });
+  assert.ok(!("error" in req) && req.card.min === "2026-12-29" && req.card.max === "2027-04-28");
+
+  const end = datePickCard("end_date", { forRequest: false, startDate: "2027-01-04", now });
+  assert.ok(!("error" in end) && end.card.min === "2027-01-04" && end.card.max === "2027-03-30" && end.card.open === true);
+  assert.ok("error" in datePickCard("end_date", { forRequest: false, startDate: null, now }));
+  assert.ok("error" in datePickCard("end_date", { forRequest: false, startDate: "2027-02-30", now }));
+  assert.ok("error" in datePickCard("end_date", { forRequest: false, startDate: "2027-06-01", now }));
+});
+
+test("pickMessageText: each kind says how to choose", () => {
+  for (const w of ["senior", "address", "service", "start_date", "end_date"] as const) {
+    assert.match(pickMessageText("Q?", "", w), /^Q\?\n\nTap /);
+  }
 });
