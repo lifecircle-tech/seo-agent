@@ -14,6 +14,8 @@ import {
 import { registerSlackContext } from "./slack-context.tool.js";
 import { registerMessagingOptOut } from "./opt-out.tool.js";
 import { registerRecruitment } from "./recruitment.tool.js";
+import { registerCarePlanCheck } from "./care-plan-check.tool.js";
+import { registerCaregiverCoach } from "./caregiver-coach.tool.js";
 
 // Add new tool registrations here as the server grows.
 export function registerTools(server: McpServer) {
@@ -28,4 +30,6 @@ export function registerTools(server: McpServer) {
   registerSlackContext(server);
   registerMessagingOptOut(server);
   registerRecruitment(server);
+  registerCarePlanCheck(server);
+  registerCaregiverCoach(server);
 }

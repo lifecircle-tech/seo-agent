@@ -35,6 +35,21 @@ async function call<T = any>(base: string | undefined, path: string, method: "GE
 const server = (path: string, method: "GET" | "POST", body?: unknown) => call(process.env.TRIAGE_SERVER_URL, path, method, body);
 const hp = (path: string, method: "GET" | "POST", body?: unknown) => call(process.env.TRIAGE_HP_URL, path, method, body);
 
+// ── App chat for the registration agent (step 9) ─────────────────────────────────
+/** The thread's last messages, oldest first, with { attachment: {id, kind, mime} } on photos / PDFs. */
+export async function appChatMessages(ref: string): Promise<{ open: boolean; messages: any[] } | null> {
+  const r = await hp(`/internal/chat-triage/threads/${ref}/context`, "GET");
+  if (!r.ok) return null;
+  return { open: String(r.data?.thread?.status ?? "open") === "open", messages: r.data?.messages || [] };
+}
+
+/** A photo / PDF sent in app chat, for check_document. Throws when it cannot be read (the tool reports it). */
+export async function appChatAttachment(id: number): Promise<{ data: Buffer; mime_type: string | null }> {
+  const r = await hp(`/internal/chat-triage/attachments/${Number(id)}`, "GET");
+  if (!r.ok || !r.data?.data_base64) throw Object.assign(new Error("attachment not readable"), { status: r.status });
+  return { data: Buffer.from(String(r.data.data_base64), "base64"), mime_type: r.data.mime ?? null };
+}
+
 export interface IdentityMatch {
   kind: "client" | "patient" | "caregiver" | "staff";
   name: string | null;
@@ -137,6 +152,24 @@ export async function postLeadNote(ref: string, text: string): Promise<boolean> 
   const r = await server(`/internal/api/wa-triage/conversations/${ref}/lead-note`, "POST", { text: text.slice(0, 3000) });
   if (!r.ok) logger.error(`[triage backends] lead note for #${ref} not posted: ${r.status} ${r.data?.code || ""}`);
   return r.ok;
+}
+
+export interface CmAlertResult { sent: boolean; cm_name: string | null; reason: string | null }
+
+/**
+ * Emergency: DM the person's Care Manager on Slack (hp-backend works out who the CM is from its records).
+ * Exactly one of clientUserId / hpUniqueId. A failed call counts as not sent, so Madhavi never promises it.
+ */
+export async function alertCareManager(a: {
+  clientUserId?: number | null; hpUniqueId?: number | null; where: string; from: string; message: string; summary?: string | null;
+}): Promise<CmAlertResult> {
+  const r = await hp("/internal/chat-triage/cm-alert", "POST", {
+    client_user_id: a.hpUniqueId ? undefined : a.clientUserId ?? undefined,
+    hp_unique_id: a.hpUniqueId ?? undefined,
+    where: a.where, from: a.from, message: a.message.slice(0, 600), summary: a.summary ? a.summary.slice(0, 300) : undefined,
+  });
+  if (!r.ok) return { sent: false, cm_name: null, reason: `hp-backend ${r.status}` };
+  return { sent: !!r.data?.sent, cm_name: r.data?.cm_name ?? null, reason: r.data?.reason ?? null };
 }
 
 export async function lookupFacts(audience: "client" | "caregiver", topic: string, id: number) {

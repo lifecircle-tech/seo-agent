@@ -26,7 +26,10 @@ export type AgentRunTrigger =
   | "scheduled_followup"
   | "weekly_follow_up"
   | "escalation_follow_up"
-  | "support_triage";
+  | "support_triage"
+  | "care_plan_check"
+  | "care_plan_check_reminder"
+  | "caregiver_coach";
 
 export interface AgentRun extends RowDataPacket {
   id: number;
