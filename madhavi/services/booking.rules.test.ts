@@ -5,6 +5,7 @@ import {
   bookingAgentOn, canBook, pendingUserText, transcriptMessages, appendTurns, safeBookingReply, cardMessageText,
   fixedLine, toolResultText, draftFromInput, requestDraftFromInput, draftButton, TRANSCRIPT_KEEP, MAX_TOOL_ROUNDS,
   pickCard, pickMessageText, isPickCard, PICK_MAX, servicePickCard, datePickCard, rateLabel, careTypeLabel, istDay, SERVICE_PICK_MAX, careTypeStep,
+  waitingRequests, waitingDetail, waitingLine, pickedSenior,
 } from "./booking.rules";
 import { decideRoute, handoffPurpose, buildCapabilities, lookupAudience, TRIAGE_TOPICS, type Classification } from "./triage.rules";
 import { BOOKING_TOOLS } from "./booking.agent";
@@ -196,6 +197,64 @@ test("pickCard: nothing saved → only the add button; long lists are capped", (
   assert.equal(pickCard("address", null).text, "No addresses are saved yet.");
   const many = pickCard("senior", { seniors: Array.from({ length: 30 }, (_, i) => ({ id: i + 1, name: `S${i + 1}` })) });
   assert.equal((many.card.options as unknown[]).length, PICK_MAX);
+});
+
+test("waitingRequests: main-service requests still waiting, one per senior", () => {
+  const w = waitingRequests({
+    open_requests: [
+      { booking_id: 21897, patient_id: 18496, start_date: "2027-01-02", main_service: true },
+      { booking_id: 21800, patient_id: 18496, start_date: "2027-02-01", main_service: true },
+      { booking_id: 21895, patient_id: 14739, start_date: null, main_service: true },
+      { booking_id: 21890, patient_id: 3466, start_date: "2027-01-05", main_service: false },
+      { booking_id: 0, patient_id: 5, main_service: true },
+    ],
+  });
+  assert.deepEqual([...w.entries()], [
+    [18496, { bookingId: 21897, startDate: "2027-01-02" }],
+    [14739, { bookingId: 21895, startDate: null }],
+  ]);
+  assert.equal(waitingRequests(null).size, 0);
+  assert.equal(waitingRequests({ open_requests: "x" }).size, 0);
+});
+
+test("pickCard: a senior with a waiting request says so on the card and in the list", () => {
+  const facts = {
+    seniors: [{ id: 18496, name: "Rachit", age: 76, gender: "Male", relation: "Grandfather" }, { id: 3466, name: "Leela", age: 84 }],
+    open_requests: [{ booking_id: 21897, patient_id: 18496, start_date: "2027-01-02", main_service: true }],
+  };
+  const s = pickCard("senior", facts);
+  assert.deepEqual(s.card.options, [
+    { id: 18496, title: "Rachit", subtitle: "76 yrs · Male · Grandfather", detail: "Booking request #21897 is waiting for confirmation" },
+    { id: 3466, title: "Leela", subtitle: "84 yrs" },
+  ]);
+  assert.equal(s.text, "1. Rachit (76 yrs · Male · Grandfather) · Booking request #21897 is waiting for confirmation\n2. Leela (84 yrs)");
+  assert.equal(waitingDetail({ bookingId: 5, startDate: null }), "Booking request #5 is waiting for confirmation");
+  // Addresses never carry it.
+  assert.deepEqual(pickCard("address", { ...facts, addresses: [{ id: 18496, label: "Home" }] }).card.options, [{ id: 18496, title: "Home", subtitle: "" }]);
+});
+
+test("waitingLine: names the request and its start, says our team has it, offers someone else", () => {
+  assert.equal(
+    waitingLine("Rachit", { bookingId: 21897, startDate: "2027-01-02" }, "Sindhu"),
+    "Hi Sindhu, Rachit already has a booking request (#21897, from 2 Jan 2027) waiting for our team to confirm, so I cannot make a second one. "
+      + "Our team has it and will call you about it. To book care for someone else, tap them below or add a new senior.",
+  );
+  assert.match(waitingLine("Leela", { bookingId: 21895, startDate: null }, null), /^Leela already has a booking request \(#21895\) waiting/);
+});
+
+test("pickedSenior: the senior tapped (or typed) on Madhavi's latest senior card", () => {
+  const card = `Hi Sindhu, who is the care for?\n\n1. Rachit\n[cards shown to pick a senior: ${JSON.stringify([{ id: 18496, name: "Rachit" }, { id: 14739, name: "mrs Leela Dattareyan" }, { id: 3466, name: "Leela" }])}]`;
+  const turns = [{ role: "user" as const, text: "I want to book a nurse" }, { role: "assistant" as const, text: card }];
+  assert.deepEqual(pickedSenior(turns, "For Rachit"), { id: 18496, name: "Rachit" });
+  assert.deepEqual(pickedSenior(turns, "for mrs leela dattareyan."), { id: 14739, name: "mrs Leela Dattareyan" });
+  assert.deepEqual(pickedSenior(turns, "Leela"), { id: 3466, name: "Leela" });
+  assert.equal(pickedSenior(turns, "For my mother"), null);
+  assert.equal(pickedSenior(turns, ""), null);
+  // Only Madhavi's latest turn counts: after the address card, a senior's name is not a pick.
+  const later = [...turns, { role: "user" as const, text: "For Leela" }, { role: "assistant" as const, text: `Where?\n[cards shown to pick a address: ${JSON.stringify([{ id: 1, name: "Home" }])}]` }];
+  assert.equal(pickedSenior(later, "For Rachit"), null);
+  assert.equal(pickedSenior([], "For Rachit"), null);
+  assert.equal(pickedSenior([{ role: "assistant", text: "[cards shown to pick a senior: not json]" }], "For Rachit"), null);
 });
 
 test("pickMessageText: Madhavi's words, the list, how to choose", () => {
