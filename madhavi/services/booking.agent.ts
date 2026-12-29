@@ -263,12 +263,16 @@ export async function runBookingTool(name: string, input: any, userId: number, a
       const r = await bookingClient(userId);
       if (!r.ok) return { ...fail(r.message), card: null };
       const pick = pickCard(what, r.data);
-      const options = (pick.card.options as { id: number; title: string }[]).map((o) => ({ id: o.id, name: o.title }));
+      const options = (pick.card.options as { id: number; title: string; detail?: string }[])
+        .map((o) => ({ id: o.id, name: o.title, ...(o.detail ? { note: o.detail } : {}) }));
+      const waiting = options.some((o) => "note" in o)
+        ? " A senior with a note has a booking request still waiting: no second one is accepted, so if they choose that senior, say the request is with our team and do not ask the other questions."
+        : "";
       return {
         content: toolResultText({
           ok: true, shown: options,
           next: options.length
-            ? "The cards appear under your reply. Ask one short question; do not list the choices. Their tap comes back as their message."
+            ? `The cards appear under your reply. Ask one short question; do not list the choices. Their tap comes back as their message.${waiting}`
             : `Nothing is saved yet: the card shows only the Add button. Ask them to add the ${what} there.`,
         }),
         card: pick,

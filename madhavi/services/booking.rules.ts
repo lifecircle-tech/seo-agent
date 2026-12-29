@@ -135,6 +135,7 @@ const clean = (v: unknown) => (v === null || v === undefined ? "" : String(v).re
 export function pickCard(what: PickWhat, facts: any): { card: Record<string, unknown>; text: string } {
   const rows: any[] = Array.isArray(what === "senior" ? facts?.seniors : facts?.addresses)
     ? (what === "senior" ? facts.seniors : facts.addresses) : [];
+  const waiting = what === "senior" ? waitingRequests(facts) : new Map<number, WaitingRequest>();
   const options: PickOption[] = [];
   for (const r of rows) {
     const id = Number(r?.id);
@@ -144,13 +145,74 @@ export function pickCard(what: PickWhat, facts: any): { card: Record<string, unk
     const subtitle = what === "senior"
       ? [age > 0 && age < 130 ? `${age} yrs` : "", clean(r?.gender), clean(r?.relation)].filter(Boolean).join(" · ")
       : [clean(r?.pincode)].filter(Boolean).join("");
-    options.push({ id, title, subtitle: subtitle.slice(0, 80) });
+    const w = waiting.get(id);
+    options.push({ id, title, subtitle: subtitle.slice(0, 80), ...(w ? { detail: waitingDetail(w) } : {}) });
     if (options.length >= PICK_MAX) break;
   }
   const text = options.length
-    ? options.map((o, i) => `${i + 1}. ${o.title}${o.subtitle ? ` (${o.subtitle})` : ""}`).join("\n")
+    ? options.map((o, i) => `${i + 1}. ${o.title}${o.subtitle ? ` (${o.subtitle})` : ""}${o.detail ? ` · ${o.detail}` : ""}`).join("\n")
     : what === "senior" ? "No seniors are saved yet." : "No addresses are saved yet.";
   return { card: { type: "pick", v: 1, what, options, add: true }, text };
+}
+
+// ── A senior whose booking request is still waiting ──────────────────────────
+// The server takes one waiting booking request per senior (/booking/check: "a second one is not accepted").
+// So the senior card says which seniors have one, and a tap on such a senior is answered at once, in code:
+// which request is waiting and that our team has it, with the seniors shown again, instead of asking every
+// other question first and handing off at the end with a line that does not say why.
+
+export interface WaitingRequest { bookingId: number; startDate: string | null }
+
+/** Senior (patient) id → their booking request still waiting for confirmation (main services only). Pure. */
+export function waitingRequests(facts: any): Map<number, WaitingRequest> {
+  const out = new Map<number, WaitingRequest>();
+  for (const o of Array.isArray(facts?.open_requests) ? facts.open_requests : []) {
+    const patientId = Number(o?.patient_id);
+    const bookingId = Number(o?.booking_id);
+    if (o?.main_service !== true || !Number.isInteger(patientId) || patientId <= 0 || !Number.isInteger(bookingId) || bookingId <= 0) continue;
+    if (out.has(patientId)) continue;
+    const day = clean(o?.start_date).slice(0, 10);
+    out.set(patientId, { bookingId, startDate: isDay(day) ? day : null });
+  }
+  return out;
+}
+
+/** The line under the senior's name on the card. Pure. */
+export function waitingDetail(w: WaitingRequest): string {
+  return `Booking request #${w.bookingId} is waiting for confirmation`;
+}
+
+/** "2026-01-02" → "2 Jan 2026". Pure. */
+function shortDay(day: string): string {
+  const [y, m, d] = day.split("-").map(Number);
+  return `${d} ${MONTHS[m - 1]} ${y}`;
+}
+
+/** What Madhavi says when the chosen senior already has a booking request waiting. Pure. */
+export function waitingLine(name: string, w: WaitingRequest, firstName: string | null): string {
+  const hi = firstName ? `Hi ${firstName}, ` : "";
+  const from = w.startDate ? `, from ${shortDay(w.startDate)}` : "";
+  return `${hi}${name} already has a booking request (#${w.bookingId}${from}) waiting for our team to confirm, `
+    + "so I cannot make a second one. Our team has it and will call you about it. "
+    + "To book care for someone else, tap them below or add a new senior.";
+}
+
+/**
+ * The senior the client picked on the senior card Madhavi showed last ("For Leela", tapped or typed), from
+ * the card note in her latest turn; null when the message is anything else. Pure.
+ */
+export function pickedSenior(turns: Turn[], userText: string): { id: number; name: string } | null {
+  let last: Turn | undefined;
+  for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === "assistant") { last = turns[i]; break; }
+  const m = last ? /\[cards shown to pick a senior: (\[[\s\S]*\])\]\s*$/.exec(last.text) : null;
+  if (!m) return null;
+  let shown: unknown;
+  try { shown = JSON.parse(m[1]); } catch { return null; }
+  if (!Array.isArray(shown)) return null;
+  const said = clean(userText).toLowerCase().replace(/^for\s+/, "").replace(/[.!]+$/, "").trim();
+  if (!said) return null;
+  const hits = shown.filter((o: any) => clean(o?.name).toLowerCase() === said && Number(o?.id) > 0);
+  return hits.length === 1 ? { id: Number(hits[0].id), name: clean(hits[0].name) } : null;
 }
 
 const SHIFTS: Record<string, string> = { "live-in": "Live-in (24 hours)", "live-out-day": "Day shift", "live-out-night": "Night shift" };
