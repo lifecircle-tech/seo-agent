@@ -102,6 +102,7 @@ export function fixedLine(kind: "handoff" | "not_ready" | "card" | `pick_${PickW
   if (kind === "not_ready") return `${hi}no problem. Whenever you are ready, just tell me what care you need and I will help you book it.`;
   if (kind === "pick_senior") return `${hi}who is the care for?`;
   if (kind === "pick_address") return `${hi}where is the care needed?`;
+  if (kind === "pick_care_type") return `${hi}which type of care is needed: nursing or caregiving?`;
   if (kind === "pick_service") return `${hi}which care would you like?`;
   if (kind === "pick_start_date") return `${hi}from which day do you need the care?`;
   if (kind === "pick_end_date") return `${hi}till when do you need it?`;
@@ -112,19 +113,21 @@ export function fixedLine(kind: "handoff" | "not_ready" | "card" | `pick_${PickW
 // Instead of asking the client to type, Madhavi shows cards to tap, one kind per message:
 //   senior / address: the app login's own records (my_seniors_and_addresses), with Add, which opens the
 //     app's own senior / address form in the chat (the app then sends "I added a new senior: <name>");
+//   care_type: Nursing or Caregiving first, with what each is and its lowest rate in the city, so the
+//     service list after it holds one kind only (6 nursing or 12 caregiving services, not all 18);
 //   service: the rate card of one city (list_services), grouped by service name, with the rate;
 //   start_date / end_date: the days the server's /booking/check accepts; the app draws the days and a
 //     calendar, and for the end "Not sure yet", 1 month, 3 months.
-// A tap is sent as the client's message ("For Leela", "At Home · Banjara Hills", "Nursing · Night shift ·
-// Female", "Start on Tue, 29 Dec 2026", "Till Mon, 28 Jan 2027", "Not sure of the end date yet").
+// A tap is sent as the client's message ("For Leela", "At Home · Banjara Hills", "Nursing", "Nursing ·
+// Night shift · Female", "Start on Tue, 29 Dec 2026", "Till Mon, 28 Jan 2027", "Not sure of the end date yet").
 
-export const PICK_WHATS = ["senior", "address", "service", "start_date", "end_date"] as const;
+export const PICK_WHATS = ["senior", "address", "care_type", "service", "start_date", "end_date"] as const;
 export type PickWhat = (typeof PICK_WHATS)[number];
 /** At most this many options on one card (the add button is always there). */
 export const PICK_MAX = 12;
 /** A city's whole Nursing + Caregiving rate card fits (6 + 12 today). */
 export const SERVICE_PICK_MAX = 24;
-export interface PickOption { id: number; title: string; subtitle: string; group?: string }
+export interface PickOption { id: number; title: string; subtitle: string; group?: string; detail?: string }
 
 const clean = (v: unknown) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim());
 
@@ -132,6 +135,7 @@ const clean = (v: unknown) => (v === null || v === undefined ? "" : String(v).re
 export function pickCard(what: PickWhat, facts: any): { card: Record<string, unknown>; text: string } {
   const rows: any[] = Array.isArray(what === "senior" ? facts?.seniors : facts?.addresses)
     ? (what === "senior" ? facts.seniors : facts.addresses) : [];
+  const waiting = what === "senior" ? waitingRequests(facts) : new Map<number, WaitingRequest>();
   const options: PickOption[] = [];
   for (const r of rows) {
     const id = Number(r?.id);
@@ -141,13 +145,74 @@ export function pickCard(what: PickWhat, facts: any): { card: Record<string, unk
     const subtitle = what === "senior"
       ? [age > 0 && age < 130 ? `${age} yrs` : "", clean(r?.gender), clean(r?.relation)].filter(Boolean).join(" · ")
       : [clean(r?.pincode)].filter(Boolean).join("");
-    options.push({ id, title, subtitle: subtitle.slice(0, 80) });
+    const w = waiting.get(id);
+    options.push({ id, title, subtitle: subtitle.slice(0, 80), ...(w ? { detail: waitingDetail(w) } : {}) });
     if (options.length >= PICK_MAX) break;
   }
   const text = options.length
-    ? options.map((o, i) => `${i + 1}. ${o.title}${o.subtitle ? ` (${o.subtitle})` : ""}`).join("\n")
+    ? options.map((o, i) => `${i + 1}. ${o.title}${o.subtitle ? ` (${o.subtitle})` : ""}${o.detail ? ` · ${o.detail}` : ""}`).join("\n")
     : what === "senior" ? "No seniors are saved yet." : "No addresses are saved yet.";
   return { card: { type: "pick", v: 1, what, options, add: true }, text };
+}
+
+// ── A senior whose booking request is still waiting ──────────────────────────
+// The server takes one waiting booking request per senior (/booking/check: "a second one is not accepted").
+// So the senior card says which seniors have one, and a tap on such a senior is answered at once, in code:
+// which request is waiting and that our team has it, with the seniors shown again, instead of asking every
+// other question first and handing off at the end with a line that does not say why.
+
+export interface WaitingRequest { bookingId: number; startDate: string | null }
+
+/** Senior (patient) id → their booking request still waiting for confirmation (main services only). Pure. */
+export function waitingRequests(facts: any): Map<number, WaitingRequest> {
+  const out = new Map<number, WaitingRequest>();
+  for (const o of Array.isArray(facts?.open_requests) ? facts.open_requests : []) {
+    const patientId = Number(o?.patient_id);
+    const bookingId = Number(o?.booking_id);
+    if (o?.main_service !== true || !Number.isInteger(patientId) || patientId <= 0 || !Number.isInteger(bookingId) || bookingId <= 0) continue;
+    if (out.has(patientId)) continue;
+    const day = clean(o?.start_date).slice(0, 10);
+    out.set(patientId, { bookingId, startDate: isDay(day) ? day : null });
+  }
+  return out;
+}
+
+/** The line under the senior's name on the card. Pure. */
+export function waitingDetail(w: WaitingRequest): string {
+  return `Booking request #${w.bookingId} is waiting for confirmation`;
+}
+
+/** "2026-01-02" → "2 Jan 2026". Pure. */
+function shortDay(day: string): string {
+  const [y, m, d] = day.split("-").map(Number);
+  return `${d} ${MONTHS[m - 1]} ${y}`;
+}
+
+/** What Madhavi says when the chosen senior already has a booking request waiting. Pure. */
+export function waitingLine(name: string, w: WaitingRequest, firstName: string | null): string {
+  const hi = firstName ? `Hi ${firstName}, ` : "";
+  const from = w.startDate ? `, from ${shortDay(w.startDate)}` : "";
+  return `${hi}${name} already has a booking request (#${w.bookingId}${from}) waiting for our team to confirm, `
+    + "so I cannot make a second one. Our team has it and will call you about it. "
+    + "To book care for someone else, tap them below or add a new senior.";
+}
+
+/**
+ * The senior the client picked on the senior card Madhavi showed last ("For Leela", tapped or typed), from
+ * the card note in her latest turn; null when the message is anything else. Pure.
+ */
+export function pickedSenior(turns: Turn[], userText: string): { id: number; name: string } | null {
+  let last: Turn | undefined;
+  for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === "assistant") { last = turns[i]; break; }
+  const m = last ? /\[cards shown to pick a senior: (\[[\s\S]*\])\]\s*$/.exec(last.text) : null;
+  if (!m) return null;
+  let shown: unknown;
+  try { shown = JSON.parse(m[1]); } catch { return null; }
+  if (!Array.isArray(shown)) return null;
+  const said = clean(userText).toLowerCase().replace(/^for\s+/, "").replace(/[.!]+$/, "").trim();
+  if (!said) return null;
+  const hits = shown.filter((o: any) => clean(o?.name).toLowerCase() === said && Number(o?.id) > 0);
+  return hits.length === 1 ? { id: Number(hits[0].id), name: clean(hits[0].name) } : null;
 }
 
 const SHIFTS: Record<string, string> = { "live-in": "Live-in (24 hours)", "live-out-day": "Day shift", "live-out-night": "Night shift" };
@@ -206,6 +271,51 @@ export function servicePickCard(services: unknown, f: ServiceFilter): { card: Re
   return { card: { type: "pick", v: 1, what: "service", options, add: false }, text };
 }
 
+/**
+ * The two kinds of care a booking can be: id = the rate card's category id. `detail` is the app's own
+ * home-screen line for each (the app shows its translation).
+ */
+export const CARE_KINDS = [
+  { id: 1, key: "nursing", title: "Nursing", detail: "Injections, dressings and catheter care by trained nurses." },
+  { id: 2, key: "caregiving", title: "Caregiving", detail: "Live-in or 10-hour help with bathing, meals and walking." },
+] as const;
+export type CareKind = (typeof CARE_KINDS)[number]["key"];
+
+/** The lowest rate of these services, "₹2,700 per day"; "" when they are not all priced in one unit. Pure. */
+function lowestRate(rows: any[]): string {
+  const priced = rows.filter((s) => rateLabel(s?.rate, s?.unit));
+  const units = new Set(priced.map((s) => clean(s?.unit).toLowerCase()));
+  if (!priced.length || units.size !== 1) return "";
+  const low = priced.reduce((a, b) => (Number(b.rate) < Number(a.rate) ? b : a));
+  return rateLabel(low.rate, low.unit);
+}
+
+/**
+ * What to show before a booking's service list, from list_services' services of one city (both kinds):
+ *   pick — Nursing and Caregiving are both sold here: the care type card, so the client chooses one first;
+ *   one  — only one kind is sold here: go straight to its services;
+ *   none — nothing on the rate card. Pure.
+ */
+export function careTypeStep(services: unknown):
+  | { step: "pick"; card: Record<string, unknown>; text: string; kinds: CareKind[] }
+  | { step: "one"; kind: CareKind }
+  | { step: "none" } {
+  const rows: any[] = Array.isArray(services) ? services : [];
+  const options: PickOption[] = [];
+  const kinds: CareKind[] = [];
+  for (const k of CARE_KINDS) {
+    const mine = rows.filter((s) => Number(s?.category_id) === k.id && Number.isInteger(Number(s?.service_city_id)) && Number(s?.service_city_id) > 0 && clean(s?.name));
+    if (!mine.length) continue;
+    const low = lowestRate(mine);
+    options.push({ id: k.id, title: k.title, subtitle: low ? `From ${low}` : "", detail: k.detail });
+    kinds.push(k.key);
+  }
+  if (!kinds.length) return { step: "none" };
+  if (kinds.length === 1) return { step: "one", kind: kinds[0] };
+  const text = options.map((o, i) => `${i + 1}. ${o.title}${o.subtitle ? ` — ${o.subtitle.replace(/^From/, "from")}` : ""}`).join("\n");
+  return { step: "pick", card: { type: "pick", v: 1, what: "care_type", options, add: false }, text, kinds };
+}
+
 /** The days a booking may start in (from tomorrow) and end by; a service request's window (from today). */
 export const BOOKING_START_DAYS = 30;
 export const BOOKING_END_DAYS = 91;
@@ -247,6 +357,7 @@ export function pickMessageText(intro: string, listText: string, what: PickWhat)
   const how = ({
     senior: "Tap the senior below, or “Add a senior” for someone new.",
     address: "Tap the address below, or “Add an address” for a new one.",
+    care_type: "Tap Nursing or Caregiving below.",
     service: "Tap the service below.",
     start_date: "Tap a day below, or the calendar for a later day.",
     end_date: "Tap “Not sure yet”, a length of time, or the calendar.",

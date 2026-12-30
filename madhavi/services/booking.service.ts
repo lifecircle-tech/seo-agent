@@ -5,9 +5,10 @@ import { logger } from "../utils/logger";
 import { updateTriageItem } from "../models/triage.model";
 import { getActiveBookingSession, startBookingSession, saveBookingSession, endBookingSession, type BookingSession } from "../models/booking.model";
 import { runBookingTurn } from "./booking.agent";
+import { bookingClient } from "./triage.backends";
 import {
   BOOKING_TOPIC, pendingUserText, appendTurns, safeBookingReply, cardMessageText, fixedLine, draftButton, pickMessageText, isPickCard,
-  PICK_WHATS, type AgentAllow, type PickWhat,
+  PICK_WHATS, pickCard, pickedSenior, waitingRequests, waitingLine, type AgentAllow, type PickWhat,
 } from "./booking.rules";
 import type { Usage } from "./triage.ai";
 
@@ -53,6 +54,7 @@ function cardNote(card: Record<string, unknown>): string {
   if (isPickCard(card)) {
     if (card.what === "start_date" || card.what === "end_date") return `[cards shown to pick the ${String(card.what)}: any day from ${String(card.min)} to ${String(card.max)}]`;
     const options = Array.isArray(card.options) ? (card.options as { id: number; title: string; group?: string }[]) : [];
+    if (card.what === "care_type") return `[cards shown to pick the care_type: ${JSON.stringify(options.map((o) => ({ category: o.title.toLowerCase() })))}]`;
     const key = card.what === "service" ? "service_city_id" : "id";
     return `[cards shown to pick a ${String(card.what)}: ${JSON.stringify(options.map((o) => ({ [key]: o.id, name: [o.group, o.title].filter(Boolean).join(" · ") })))}]`;
   }
@@ -60,6 +62,46 @@ function cardNote(card: Record<string, unknown>): string {
     ? ["type", "serviceCityId", "serviceName", "kind", "cityId", "patientId", "addressId", "startDate", "endDate", "what"]
     : ["serviceCityId", "serviceName", "cityId", "patientId", "addressId", "startDate", "endDate", "healthConditionIds", "coupon"];
   return `[card shown: ${JSON.stringify(Object.fromEntries(keep.map((k) => [k, card[k] ?? null])))}]`;
+}
+
+/**
+ * The client picked a senior whose booking request is still waiting for confirmation (the server takes no
+ * second one): say so now, in code, and show the seniors again, instead of letting the model ask every other
+ * question and hand off at the end. Null when the message is not such a pick (or anything fails): the model
+ * runs as usual. Never throws.
+ */
+async function waitingSeniorStep(
+  ctx: BookingStepContext, s: BookingSession | null, userText: string, userMessage: string,
+): Promise<BookingStep | null> {
+  try {
+    const picked = s ? pickedSenior(s.transcript, userText) : null;
+    if (!s || !picked) return null;
+    const facts = await bookingClient(ctx.userId);
+    const w = facts.ok ? waitingRequests(facts.data).get(picked.id) : undefined;
+    if (!w) return null;
+    const intro = waitingLine(picked.name, w, ctx.firstName);
+    const pick = pickCard("senior", facts.data);
+    const text = pickMessageText(intro, pick.text, "senior");
+    const card = { ...pick.card, intro };
+    const sent = await ctx.send(text, card);
+    if (sent.ok && !sent.stale && !ctx.dryRun) {
+      await saveBookingSession(s.id, {
+        transcript: appendTurns(s.transcript, userMessage, `${text}\n${cardNote(card)}`), status: "active", endReason: null,
+        card: null, cardShown: false, usage: { input_tokens: 0, output_tokens: 0 }, itemId: ctx.itemId,
+      }).catch((err) => logger.error("[booking] could not save the session:", err));
+    }
+    await updateTriageItem(ctx.itemId, {
+      topic: BOOKING_TOPIC, route: "BOOKING", reply_text: text,
+      route_reason: `booking assistant session ${s.id}: request #${w.bookingId} still waiting for this senior${sent.stale ? "; skipped, newer message or staff replied" : ""}`,
+      status: ctx.dryRun ? "dry_run" : sent.stale ? "closed" : sent.ok ? "answered" : "failed",
+      answered_at: sent.ok && !sent.stale ? ctx.now : null, error: sent.ok || sent.stale ? null : "send failed",
+    });
+    if (sent.ok || sent.stale) return { outcome: "done" };
+    return { outcome: "handoff", reason: "booking reply could not be sent", summary: `Client is booking for ${picked.name}, whose request #${w.bookingId} is still waiting.`, replyText: null };
+  } catch (err) {
+    logger.error("[booking] waiting-request check failed:", err);
+    return null;
+  }
 }
 
 /**
@@ -84,6 +126,10 @@ export async function runBookingStep(ctx: BookingStepContext, session: BookingSe
 
   const userText = pendingUserText(ctx.context, ctx.text);
   const userMessage = `${systemNote(ctx.now, ctx.firstName)}\n${userText}`;
+
+  const waiting = await waitingSeniorStep(ctx, s, userText, userMessage);
+  if (waiting) return waiting;
+
   let r;
   try {
     r = await runBookingTurn({

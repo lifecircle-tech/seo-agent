@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import {
   bookingAgentOn, canBook, pendingUserText, transcriptMessages, appendTurns, safeBookingReply, cardMessageText,
   fixedLine, toolResultText, draftFromInput, requestDraftFromInput, draftButton, TRANSCRIPT_KEEP, MAX_TOOL_ROUNDS,
-  pickCard, pickMessageText, isPickCard, PICK_MAX, servicePickCard, datePickCard, rateLabel, careTypeLabel, istDay, SERVICE_PICK_MAX,
+  pickCard, pickMessageText, isPickCard, PICK_MAX, servicePickCard, datePickCard, rateLabel, careTypeLabel, istDay, SERVICE_PICK_MAX, careTypeStep,
+  waitingRequests, waitingDetail, waitingLine, pickedSenior,
 } from "./booking.rules";
 import { decideRoute, handoffPurpose, buildCapabilities, lookupAudience, TRIAGE_TOPICS, type Classification } from "./triage.rules";
 import { BOOKING_TOOLS } from "./booking.agent";
@@ -198,6 +199,64 @@ test("pickCard: nothing saved → only the add button; long lists are capped", (
   assert.equal((many.card.options as unknown[]).length, PICK_MAX);
 });
 
+test("waitingRequests: main-service requests still waiting, one per senior", () => {
+  const w = waitingRequests({
+    open_requests: [
+      { booking_id: 21897, patient_id: 18496, start_date: "2027-01-02", main_service: true },
+      { booking_id: 21800, patient_id: 18496, start_date: "2027-02-01", main_service: true },
+      { booking_id: 21895, patient_id: 14739, start_date: null, main_service: true },
+      { booking_id: 21890, patient_id: 3466, start_date: "2027-01-05", main_service: false },
+      { booking_id: 0, patient_id: 5, main_service: true },
+    ],
+  });
+  assert.deepEqual([...w.entries()], [
+    [18496, { bookingId: 21897, startDate: "2027-01-02" }],
+    [14739, { bookingId: 21895, startDate: null }],
+  ]);
+  assert.equal(waitingRequests(null).size, 0);
+  assert.equal(waitingRequests({ open_requests: "x" }).size, 0);
+});
+
+test("pickCard: a senior with a waiting request says so on the card and in the list", () => {
+  const facts = {
+    seniors: [{ id: 18496, name: "Rachit", age: 76, gender: "Male", relation: "Grandfather" }, { id: 3466, name: "Leela", age: 84 }],
+    open_requests: [{ booking_id: 21897, patient_id: 18496, start_date: "2027-01-02", main_service: true }],
+  };
+  const s = pickCard("senior", facts);
+  assert.deepEqual(s.card.options, [
+    { id: 18496, title: "Rachit", subtitle: "76 yrs · Male · Grandfather", detail: "Booking request #21897 is waiting for confirmation" },
+    { id: 3466, title: "Leela", subtitle: "84 yrs" },
+  ]);
+  assert.equal(s.text, "1. Rachit (76 yrs · Male · Grandfather) · Booking request #21897 is waiting for confirmation\n2. Leela (84 yrs)");
+  assert.equal(waitingDetail({ bookingId: 5, startDate: null }), "Booking request #5 is waiting for confirmation");
+  // Addresses never carry it.
+  assert.deepEqual(pickCard("address", { ...facts, addresses: [{ id: 18496, label: "Home" }] }).card.options, [{ id: 18496, title: "Home", subtitle: "" }]);
+});
+
+test("waitingLine: names the request and its start, says our team has it, offers someone else", () => {
+  assert.equal(
+    waitingLine("Rachit", { bookingId: 21897, startDate: "2027-01-02" }, "Sindhu"),
+    "Hi Sindhu, Rachit already has a booking request (#21897, from 2 Jan 2027) waiting for our team to confirm, so I cannot make a second one. "
+      + "Our team has it and will call you about it. To book care for someone else, tap them below or add a new senior.",
+  );
+  assert.match(waitingLine("Leela", { bookingId: 21895, startDate: null }, null), /^Leela already has a booking request \(#21895\) waiting/);
+});
+
+test("pickedSenior: the senior tapped (or typed) on Madhavi's latest senior card", () => {
+  const card = `Hi Sindhu, who is the care for?\n\n1. Rachit\n[cards shown to pick a senior: ${JSON.stringify([{ id: 18496, name: "Rachit" }, { id: 14739, name: "mrs Leela Dattareyan" }, { id: 3466, name: "Leela" }])}]`;
+  const turns = [{ role: "user" as const, text: "I want to book a nurse" }, { role: "assistant" as const, text: card }];
+  assert.deepEqual(pickedSenior(turns, "For Rachit"), { id: 18496, name: "Rachit" });
+  assert.deepEqual(pickedSenior(turns, "for mrs leela dattareyan."), { id: 14739, name: "mrs Leela Dattareyan" });
+  assert.deepEqual(pickedSenior(turns, "Leela"), { id: 3466, name: "Leela" });
+  assert.equal(pickedSenior(turns, "For my mother"), null);
+  assert.equal(pickedSenior(turns, ""), null);
+  // Only Madhavi's latest turn counts: after the address card, a senior's name is not a pick.
+  const later = [...turns, { role: "user" as const, text: "For Leela" }, { role: "assistant" as const, text: `Where?\n[cards shown to pick a address: ${JSON.stringify([{ id: 1, name: "Home" }])}]` }];
+  assert.equal(pickedSenior(later, "For Rachit"), null);
+  assert.equal(pickedSenior([], "For Rachit"), null);
+  assert.equal(pickedSenior([{ role: "assistant", text: "[cards shown to pick a senior: not json]" }], "For Rachit"), null);
+});
+
 test("pickMessageText: Madhavi's words, the list, how to choose", () => {
   assert.equal(
     pickMessageText("Who is the care for?", "1. Leela", "senior"),
@@ -206,15 +265,66 @@ test("pickMessageText: Madhavi's words, the list, how to choose", () => {
   assert.match(pickMessageText("Where?", "", "address"), /^Where\?\n\nTap the address below/);
 });
 
-test("the booking tools offer show_picker (all five kinds, strict: every field required) and the prompt says to use it", async () => {
+test("the booking tools offer show_picker (all six kinds, strict: every field required) and the prompt says to use it", async () => {
   const t = BOOKING_TOOLS.find((x) => x.name === "show_picker") as any;
   assert.ok(t);
-  assert.deepEqual(t.input_schema.properties.what.enum, ["senior", "address", "service", "start_date", "end_date"]);
+  assert.deepEqual(t.input_schema.properties.what.enum, ["senior", "address", "care_type", "service", "start_date", "end_date"]);
   assert.deepEqual([...t.input_schema.required].sort(), Object.keys(t.input_schema.properties).sort());
-  assert.deepEqual(t.input_schema.properties.category.anyOf[0].enum, ["nursing", "caregiving", "both", "equipment", "consultation", "therapy", "diagnostics"]);
+  // One kind at a time: "both" is the care_type card's question, not a service list.
+  assert.deepEqual(t.input_schema.properties.category.anyOf[0].enum, ["nursing", "caregiving", "equipment", "consultation", "therapy", "diagnostics"]);
   const { BOOKING_SYSTEM } = await import("./booking.agent");
   assert.match(BOOKING_SYSTEM, /show_picker/);
+  assert.match(BOOKING_SYSTEM, /Nursing and Caregiving are always a separate question/);
+  assert.doesNotMatch(BOOKING_SYSTEM, /or both when they have not said/);
   assert.doesNotMatch(BOOKING_SYSTEM, /must be added in the app first/);
+  // list_services still reads both kinds at once.
+  const ls = BOOKING_TOOLS.find((x) => x.name === "list_services") as any;
+  assert.ok(ls.input_schema.properties.category.enum.includes("both"));
+});
+
+const BOTH_KINDS = [
+  { service_city_id: 7, name: "Nursing", category_id: 1, care_type: "Live-In", caregiver_gender: "Female", rate: 3000, unit: "PERDAY" },
+  { service_city_id: 11, name: "Nursing", category_id: 1, care_type: "Live-Out-Night", caregiver_gender: "Female", rate: 2700, unit: "PERDAY" },
+  { service_city_id: 1, name: "Caregiving", category_id: 2, care_type: "Live-In", caregiver_gender: "Female", rate: 1200, unit: "PERDAY" },
+  { service_city_id: 104, name: "Caregiving (Premium)", category_id: 2, care_type: "Live-In", caregiver_gender: "Male", rate: 1800, unit: "PERDAY" },
+  { service_city_id: 0, name: "No id", category_id: 2, rate: 1, unit: "PERDAY" },
+];
+
+test("careTypeStep: both kinds sold → the Nursing / Caregiving card, each with what it is and its lowest rate", () => {
+  const r = careTypeStep(BOTH_KINDS);
+  assert.equal(r.step, "pick");
+  if (r.step !== "pick") return;
+  assert.deepEqual(r.kinds, ["nursing", "caregiving"]);
+  assert.deepEqual(r.card, {
+    type: "pick", v: 1, what: "care_type", add: false,
+    options: [
+      { id: 1, title: "Nursing", subtitle: "From ₹2,700 per day", detail: "Injections, dressings and catheter care by trained nurses." },
+      { id: 2, title: "Caregiving", subtitle: "From ₹1,200 per day", detail: "Live-in or 10-hour help with bathing, meals and walking." },
+    ],
+  });
+  assert.equal(r.text, "1. Nursing — from ₹2,700 per day\n2. Caregiving — from ₹1,200 per day");
+  assert.equal(isPickCard(r.card), true);
+});
+
+test("careTypeStep: one kind sold → straight to its services; none → nothing; mixed units → no 'from' price", () => {
+  assert.deepEqual(careTypeStep(BOTH_KINDS.filter((s) => s.category_id === 2)), { step: "one", kind: "caregiving" });
+  assert.deepEqual(careTypeStep(BOTH_KINDS.filter((s) => s.category_id === 1)), { step: "one", kind: "nursing" });
+  assert.deepEqual(careTypeStep([]), { step: "none" });
+  assert.deepEqual(careTypeStep(null), { step: "none" });
+  // Equipment etc. (category 3+) never count as a kind of booking.
+  assert.deepEqual(careTypeStep([{ service_city_id: 50, name: "Wheelchair", category_id: 3, rate: 500, unit: "PERMONTH" }]), { step: "none" });
+  const mixed = careTypeStep([...BOTH_KINDS, { service_city_id: 9, name: "Nursing", category_id: 1, care_type: "Live-In", rate: 400, unit: "PERHOUR" }]);
+  assert.equal(mixed.step, "pick");
+  if (mixed.step !== "pick") return;
+  const nursing = (mixed.card.options as any[])[0];
+  assert.equal(nursing.subtitle, "", "₹400 per hour is not 'from' a per-day rate");
+  assert.match(mixed.text, /^1\. Nursing\n2\. Caregiving — from ₹1,200 per day$/);
+});
+
+test("care_type: its fixed line and how-to line", () => {
+  assert.equal(fixedLine("pick_care_type", "Sindhu"), "Hi Sindhu, which type of care is needed: nursing or caregiving?");
+  assert.equal(pickMessageText("Which type of care?", "1. Nursing\n2. Caregiving", "care_type"),
+    "Which type of care?\n\n1. Nursing\n2. Caregiving\n\nTap Nursing or Caregiving below.");
 });
 
 const RATE_CARD = [

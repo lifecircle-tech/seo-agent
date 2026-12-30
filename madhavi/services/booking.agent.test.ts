@@ -184,3 +184,11 @@ test("runBookingTool: the service picker needs a city and a known category; the 
   assert.equal(start.card?.card.what, "start_date");
   assert.match(start.content, /"from":"\d{4}-\d{2}-\d{2}"/);
 });
+
+test("runBookingTool: the care_type picker needs the address's city, like the service picker", async () => {
+  const { runBookingTool } = await import("./booking.agent");
+  const noCity = await runBookingTool("show_picker", { what: "care_type", city_id: null, category: null }, 2452);
+  assert.equal(noCity.isError, true);
+  assert.equal(noCity.card, null);
+  assert.match(noCity.content, /city_id/);
+});
