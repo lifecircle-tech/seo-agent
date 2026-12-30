@@ -1,3 +1,4 @@
+import { assertBudget } from "../../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   Message,
@@ -22,6 +23,7 @@ async function callWithRetry(
   action: string = "seo.city_page_generate",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
+  await assertBudget("claude");
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
       const startedAt = Date.now();

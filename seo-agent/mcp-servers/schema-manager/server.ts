@@ -1,3 +1,4 @@
+import { storeSchema } from "../../services/faq-schema.js";
 import { wpFetch } from "../../../libs/wordpress.js";
 import { logger } from "../../utils/logger.js";
 
@@ -152,54 +153,10 @@ export async function suggestSchemaImprovements(
 }
 
 // ── Tool: push_schema_to_page ─────────────────────────────────────────
-export async function pushSchemaToPage(
-  siteId: number,
-  pageUrl: string,
-  schemaJson: unknown,
-) {
-  // Resolve page ID by slug
-  const parsed = new URL(pageUrl);
-  const slug =
-    parsed.pathname
-      .replace(/^\/|\/$/g, "")
-      .split("/")
-      .pop() ?? "";
-
-  let pageId = null;
-  for (const postType of ["pages", "posts"]) {
-    const results = (await wpFetch(
-      siteId,
-      "GET",
-      `/${postType}?slug=${encodeURIComponent(slug)}&_fields=id`,
-    )) as Array<{ id: number }>;
-    if (results.length > 0) {
-      pageId = results[0].id;
-      break;
-    }
-  }
-  if (!pageId) throw new Error(`Page not found for URL: ${pageUrl}`);
-
-  // ── PERMANENT PUBLISH GUARD ───────────────────────────────────────
-  // push_schema_to_page MUST NEVER set post_status to 'publish'.
-  // Only meta is written — page status is never touched.
-  const payload = {
-    meta: { _seo_agent_schema: JSON.stringify(schemaJson) },
-  };
-  // ─────────────────────────────────────────────────────────────────
-
-  const updated = (await wpFetch(
-    siteId,
-    "PUT",
-    `/pages/${pageId}`,
-    payload,
-  )) as { id: number; link: string };
-
-  return {
-    ok: true,
-    id: updated.id,
-    url: updated.link,
-    schema_stored: true,
-  };
+/** Step 9 (G13): stored through plugin 1.4 (pages or posts, any site) and printed in <head>. Never publishes. */
+export async function pushSchemaToPage(siteId: number, pageUrl: string, schemaJson: unknown) {
+  const out = await storeSchema(siteId, pageUrl, schemaJson as Record<string, unknown>);
+  return { ok: true, id: out.id, url: pageUrl, schema_stored: true };
 }
 
 const suggestSchemaImprovementsForPages = async (pageList: Array<string>) => {

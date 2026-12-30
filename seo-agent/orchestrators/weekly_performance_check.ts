@@ -1,3 +1,4 @@
+import { jobSites } from "../services/job-sites.js";
 import {
   Message,
   MessageCreateParamsNonStreaming,
@@ -13,7 +14,7 @@ import {
   getStreamedAIResponse,
 } from "../services/anthropic.service.js";
 
-import { createApprovalQueue } from "../mcp-servers/cms-connector/server.js";
+import { queueCompetingPages } from "../lead-gap/lead-gap.service.js";
 
 import { getPagesAndKeywords } from "../controllers/page.controller.js";
 import { createOpportunity } from "../controllers/opportunities.controller.js";
@@ -242,28 +243,8 @@ async function runWeeklyPerformanceCheckTasks(siteId: number) {
           `[create_opportunity_queue] Opportunity created : ${opp.topic}`,
         );
       } else if (opp.opportunity_type === "consolidate_or_differentiate") {
-        // create approvals
-        await createApprovalQueue([
-          {
-            site_id: siteId,
-            module: "cms-connector",
-            type: "canonical",
-            priority: opp.priority,
-            title: opp.opportunity_details.title,
-            original_content: {
-              url: opp.opportunity_details.url,
-              keywords: opp.opportunity_details.target_keywords,
-              current_title: opp.opportunity_details.title,
-            },
-            suggested_content: {
-              recommended_primary_url:
-                opp.opportunity_details.recommended_primary_url,
-              competing_urls: opp.opportunity_details.competing_urls,
-            },
-            reason: opp.reasoning,
-            preview_url: opp.opportunity_details.url,
-          },
-        ]);
+        // L6-4: no group canonical approvals; a competing-pages item with Merge / Differentiate / Set intended page
+        await queueCompetingPages(siteId, opp, "weekly_performance");
       } else {
         await createOpportunity({
           ...opp,
@@ -287,7 +268,7 @@ async function runWeeklyPerformanceCheckTasks(siteId: number) {
 }
 
 export async function weeklyPerformanceCheck() {
-  for (let site of [1, 2]) {
+  for (let site of jobSites()) {
     await runWeeklyPerformanceCheckTasks(site);
   }
 }

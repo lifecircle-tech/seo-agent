@@ -1,3 +1,4 @@
+import { assertBudget } from "../../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { createApprovalQueue } from "../cms-connector/server.js";
 import { gbpFetch, listLocations } from "../gbp-manager/server.js";
@@ -167,6 +168,7 @@ Response guidelines:
 
 Return ONLY the response text, nothing else.`;
 
+  await assertBudget("claude");
   const startedAt = Date.now();
   const response = await client.messages.create({
     model: "claude-haiku-4-5",

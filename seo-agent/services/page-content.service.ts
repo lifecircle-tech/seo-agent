@@ -1,3 +1,4 @@
+import { paaFor } from "./paa-cache.service.js";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
 import { randomUUID } from "node:crypto";
@@ -12,13 +13,26 @@ import {
   updatePageContentError,
 } from "../controllers/page-content.controller.js";
 import { analyseFAQwithAI, analyseWithAI } from "../orchestrators/content.js";
-import { io } from "../../server.js";
+import { brandFactsFor } from "../lead-gap/lead-gap.service.js";
+import { insightPackFor } from "../lead-gap/insights.js";
+import { pastResultsFor } from "../learn/learn.service.js";
 import { getKeywordsOverview, getPaaQuestions } from "./dataForSEO.service.js";
 import { logger } from "../utils/logger.js";
 import { getDomain } from "../../libs/functions.js";
 import { getPagePerformance } from "./google.service.js";
 import { getKeywordRankings } from "../mcp-servers/keyword-tracker/server.js";
 import { getAllWPPages } from "./wordpress.service.js";
+
+/**
+ * Live dashboard events. server.ts is imported lazily: a top-level import made loading this module
+ * start the whole app (cron jobs included), e.g. from a unit test. In the running app server.ts is
+ * already loaded, so this is the same io instance.
+ */
+function emitToDashboards(event: string, data: unknown): void {
+  import("../../server.js")
+    .then(({ io }) => io.emit(event, data))
+    .catch((err) => logger.warn(`[page-content] live update ${event} not sent: ${err?.message}`));
+}
 
 const turndown = new TurndownService({
   headingStyle: "atx",
@@ -352,7 +366,7 @@ export async function runPageContentAgent(id: string) {
 
     let paaQuestions: any[] = (
       await Promise.all(
-        target_keywords.map((keyword: string) => getPaaQuestions(keyword)),
+        target_keywords.map((keyword: string) => paaFor(site_id, keyword)),
       )
     ).flat();
 
@@ -370,7 +384,7 @@ export async function runPageContentAgent(id: string) {
       keywords_analytics,
       update_details: { previous_updated_at: page?.acknowledged_at },
     });
-    io.emit("content:created", result);
+    emitToDashboards("content:created", result);
     recordId = result.id;
 
     let site_pages = (await getAllWPPages(site_id)) as any[];
@@ -386,6 +400,9 @@ export async function runPageContentAgent(id: string) {
     // fetch page content from WordPress
     const content = await getPageContent(site_id, url, original_content.type);
 
+    const brandFacts = await brandFactsFor(site_id, [url, ...target_keywords]);
+    const insightPack = await insightPackFor([url, original_content.title, ...target_keywords]);
+    const pastResults = await pastResultsFor(site_id, url, [original_content.title, ...target_keywords]);
     let response = {} as { content: string; reason: any };
     logger.info(`[page-content.service] Running agent for ${url}...`);
     if (original_content.type === "post") {
@@ -395,7 +412,10 @@ export async function runPageContentAgent(id: string) {
         pagePerformance,
         keywordPerformance,
         paaQuestions.map((q) => q.question),
-        site_pages
+        site_pages,
+        brandFacts,
+        insightPack,
+        pastResults,
       );
     } else {
       response = await analyseFAQwithAI(
@@ -404,6 +424,9 @@ export async function runPageContentAgent(id: string) {
         pagePerformance,
         keywordPerformance,
         paaQuestions.map((q) => q.question),
+        brandFacts,
+        insightPack,
+        pastResults,
       );
     }
 
@@ -413,13 +436,13 @@ export async function runPageContentAgent(id: string) {
       response.content,
       response.reason,
     );
-    io.emit("content:updated", record);
+    emitToDashboards("content:updated", record);
 
     return { success: true, record };
   } catch (err) {
     logger.error(`[page-content.service] Error processing :`, err);
     const record = await updatePageContentError(recordId);
-    io.emit("content:updated", record);
+    emitToDashboards("content:updated", record);
     return { success: false, error: "Database error" };
   }
 }

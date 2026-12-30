@@ -5,6 +5,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { createMcpServer } from "./createMcpServer.js";
 import { logToolCall } from "./toolCallLogger.js";
 import { logger } from "../../madhavi/utils/logger.js";
+import { requireInternalToken, warnIfNoInternalToken } from "../../middleware/auth.middleware.js";
 
 function logToolCallsInRequest(
   body: unknown,
@@ -37,8 +38,11 @@ function logToolCallsInRequest(
 export function mountMcpRoutes(app: Express, path = "/mcp") {
   const transports = new Map<string, StreamableHTTPServerTransport>();
   logger.log("Lifecircle MCP Server started...");
+  // The tools read patient, booking and payment data and can send WhatsApp messages:
+  // only callers inside LifeCircle (Madhavi) holding INTERNAL_API_TOKEN may connect.
+  warnIfNoInternalToken(path);
 
-  app.post(path, async (req, res) => {
+  app.post(path, requireInternalToken, async (req, res) => {
     const sessionId = req.header("mcp-session-id");
     let transport = sessionId ? transports.get(sessionId) : undefined;
 
@@ -85,6 +89,6 @@ export function mountMcpRoutes(app: Express, path = "/mcp") {
     await transport.handleRequest(req, res);
   }
 
-  app.get(path, handleSessionRequest);
-  app.delete(path, handleSessionRequest);
+  app.get(path, requireInternalToken, handleSessionRequest);
+  app.delete(path, requireInternalToken, handleSessionRequest);
 }

@@ -1,3 +1,6 @@
+import { jobSites } from "../services/job-sites.js";
+import { linkList } from "../services/prompt-trim.js";
+import { paaFor } from "../services/paa-cache.service.js";
 import {
   Message,
   MessageCreateParamsNonStreaming,
@@ -49,6 +52,9 @@ import {
 import { getKeywordRankings } from "../mcp-servers/keyword-tracker/server.js";
 import { upsertKeywords } from "../controllers/keywords.controller.js";
 import { getAIResponse } from "../services/anthropic.service.js";
+import { brandFactsFor } from "../lead-gap/lead-gap.service.js";
+import { insightPackFor } from "../lead-gap/insights.js";
+import { pastResultsFor } from "../learn/learn.service.js";
 
 // ── Config ────────────────────────────────────────────────────────────
 dotenv.config();
@@ -148,6 +154,7 @@ async function processMetaRewriteOpportunity(
 
   const prompt = renderPrompt("opportunity_meta_rewrite", {
     brand_name: site.brand_name,
+    brand_facts: await brandFactsFor(site.site_id, [url, ...targetKeywords]),
     page_details: JSON.stringify({
   url: wpPage.url,
   type: wpPage.type,
@@ -217,6 +224,14 @@ async function processRefreshContentOpportunity(
   const url: string = details.url;
   const targetKeywords: string[] = details.target_keywords ?? [];
 
+  // One cooldown per URL across meta, refresh, canonical and merge (L6-5)
+  const blockReason = (await getMetaRewriteBlocks(opp.site_id)).get(normalizeUrl(url));
+  if (blockReason) {
+    await ignoreOpportunity(opp.id, "agent", `Skipped by agent: ${blockReason}`);
+    logger.info(`[daily_opportunity_tasks] refresh skipped for ${url}: ${blockReason}`);
+    return;
+  }
+
   let wpPage = await getWPPageDetails(opp.site_id, url);
   if (!wpPage) {
     logger.warn(`[daily_opportunity_tasks] Page not found for URL: ${url}`);
@@ -253,7 +268,7 @@ async function processRefreshContentOpportunity(
   );
 
   let paaQuestions: any[] = (
-    await Promise.all(targetKeywords.map((keyword) => getPaaQuestions(keyword)))
+    await Promise.all(targetKeywords.map((keyword) => paaFor(opp.site_id, keyword)))
   ).flat();
 
   const paaFromRecords = await getPaaQuestionsByQuestions(
@@ -269,6 +284,9 @@ async function processRefreshContentOpportunity(
 
   const prompt = renderPrompt("refresh_content", {
     brand_name: site.brand_name,
+    brand_facts: await brandFactsFor(site.site_id, [url, ...targetKeywords]),
+    insight_pack: await insightPackFor([url, wpPage.title, ...targetKeywords]),
+    past_results: await pastResultsFor(site.site_id, url, [wpPage.title, ...targetKeywords]),
     current_content: currentContent,
     page_details: JSON.stringify({
   url: wpPage.url,
@@ -281,7 +299,7 @@ async function processRefreshContentOpportunity(
     page_performance: JSON.stringify(pagePerformance),
     keyword_performance: JSON.stringify(keywordPerformance),
     paa_questions: JSON.stringify(paaQuestions.map((q) => q.question).slice(0, 8)),
-    site_pages: JSON.stringify(sitePages),
+    site_pages: linkList(sitePages, [url, ...targetKeywords]),
     reason_flagged: opp.reasoning,
     suggested_focus: opp.description,
     sections_to_update: JSON.stringify(details.sections_to_update ?? []),
@@ -294,7 +312,7 @@ async function processRefreshContentOpportunity(
   );
   logger.debug(
     "[daily_opportunity_tasks] Content generation complete",
-    response.source,
+    response?.source,
   );
 
   if (!response) {
@@ -315,7 +333,7 @@ async function processRefreshContentOpportunity(
   }));
 
   // Mark PAA as used
-  const used_paa = response.paa;
+  const used_paa: string[] = Array.isArray(response.paa) ? response.paa : [];
   const paaInRecords = paaFromRecords.filter((q) =>
     used_paa.includes(q.question),
   );
@@ -421,7 +439,7 @@ async function processNewContentOpportunity(
   );
 
   let paaQuestions: any[] = (
-    await Promise.all(targetKeywords.map((keyword) => getPaaQuestions(keyword)))
+    await Promise.all(targetKeywords.map((keyword) => paaFor(opp.site_id, keyword)))
   ).flat();
 
   const paaFromRecords = await getPaaQuestionsByQuestions(
@@ -434,6 +452,9 @@ async function processNewContentOpportunity(
       : renderPrompt("new_content_page_instruction");
 
   const prompt = renderPrompt("new_content", {
+    brand_facts: await brandFactsFor(site.site_id, [url, details.title, ...targetKeywords]),
+    insight_pack: await insightPackFor([url, details.title, ...targetKeywords]),
+    past_results: await pastResultsFor(site.site_id, url, [details.title, ...targetKeywords]),
     page_details: JSON.stringify({
   url: details.url,
   type: pageType,
@@ -442,7 +463,7 @@ async function processNewContentOpportunity(
 }),
     keyword_performance: JSON.stringify(keywordPerformance),
     paa_questions: JSON.stringify(paaQuestions.map((q) => q.question).slice(0, 8)),
-    site_pages: JSON.stringify(sitePages),
+    site_pages: linkList(sitePages, [url, ...targetKeywords]),
     reason_flagged: opp.reasoning,
     suggested_focus: opp.description,
     content_instruction: contentInstruction,
@@ -451,7 +472,7 @@ async function processNewContentOpportunity(
   const response = await getResponse("daily_opportunity.new_content", prompt);
   logger.debug(
     "[daily_opportunity_tasks] Content generation complete",
-    response.source,
+    response?.source,
   );
 
   if (!response) {
@@ -472,7 +493,7 @@ async function processNewContentOpportunity(
   }));
 
   // Mark PAA as used
-  const used_paa = response.paa;
+  const used_paa: string[] = Array.isArray(response.paa) ? response.paa : [];
   const paaInRecords = paaFromRecords.filter((q) =>
     used_paa.includes(q.question),
   );
@@ -518,7 +539,7 @@ export async function dailyOpportunityTasks() {
 
   // let site = sites.find((s) => s.site_id == 1) as any;
 
-  for (const site of sites.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of sites.filter((s) => jobSites().includes(s.site_id))) {
     if (!site) {
       logger.error(`[daily_opportunity_tasks] No site config found`);
       return;

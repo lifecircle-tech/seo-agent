@@ -1,3 +1,4 @@
+import { indexingAllowed, INDEXING_SKIPPED } from "../../services/indexing-policy.js";
 import {
   getSearchConsoleClient,
   getIndexingClient,
@@ -12,6 +13,7 @@ const THRESHOLDS = {
   mobile_score: 70, // alert if mobile score < 70
   lcp_ms: 2500, // alert if LCP > 2.5s
   cls: 0.1, // alert if CLS > 0.1
+  inp_ms: 200, // step 9c (G11): alert if INP > 200 ms (Google's "good" limit; INP replaced FID)
 };
 
 // ── PageSpeed Insights helper ─────────────────────────────────────────
@@ -561,6 +563,10 @@ export async function requestIndexing(
   const submitted: IndexingSubmitItem[] = [];
 
   for (const url of urls) {
+    if (!indexingAllowed(url)) {
+      submitted.push({ url, status: "error", error: INDEXING_SKIPPED });
+      continue;
+    }
     logger.info(`[request_indexing] Requesting Indexing for: ${url}`);
     try {
       await indexing.urlNotifications.publish({
@@ -656,6 +662,9 @@ export async function getCoreWebVitals(
     alerts.push(
       `CLS is ${finalCls.toFixed(3)} — exceeds threshold of ${THRESHOLDS.cls}`,
     );
+  }
+  if (finalInp > THRESHOLDS.inp_ms) {
+    alerts.push(`INP is ${finalInp} ms — exceeds threshold of ${THRESHOLDS.inp_ms} ms`);
   }
 
   logger.info(

@@ -1,3 +1,5 @@
+import { assertBudget, recordSpend } from "../jobs/budget.js";
+import { dfsUsd } from "../jobs/jobs.rules.js";
 import { getDomain } from "../../libs/functions";
 import { logger } from "../utils/logger";
 
@@ -19,7 +21,8 @@ function dfsBase(): string {
   ).replace(/\/$/, "");
 }
 
-async function dfsPost<T = any>(endpoint: string, body: object[]): Promise<T> {
+export async function dfsPost<T = any>(endpoint: string, body: object[]): Promise<T> {
+  await assertBudget("dataforseo");
   const res = await fetch(`${dfsBase()}${endpoint}`, {
     method: "POST",
     headers: {
@@ -34,7 +37,9 @@ async function dfsPost<T = any>(endpoint: string, body: object[]): Promise<T> {
       `DataForSEO ${endpoint} error ${res.status}: ${msg.slice(0, 300)}`,
     );
   }
-  return res.json() as Promise<T>;
+  const json = (await res.json()) as T;
+  void recordSpend("dataforseo", dfsUsd(json)).catch(() => undefined);
+  return json;
 }
 
 export async function getCompetitorsKeywords(

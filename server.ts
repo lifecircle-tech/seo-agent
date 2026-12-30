@@ -9,10 +9,13 @@ import express, { Request, Response, NextFunction } from "express";
 import { createServer } from "node:http";
 import { Server as SocketIOServer } from "socket.io";
 import cors from "cors";
-import cron from "node-cron";   
+import { defineJob, startWatchdog } from "./seo-agent/jobs/runner.js";
+import "./seo-agent/jobs/budget.js"; // registers the Claude spend counter
 
 // Lifecircle MCPs
 import { mountMcpRoutes } from "./MCPs/server/httpTransport";
+import { requireInternalToken, verifyWebToken } from "./middleware/auth.middleware.js";
+import { hasForm, SEO_ACCESS } from "./middleware/seo-access.js";
 import { madhavi_server } from "./madhavi/server";
     
 import { seoAgentRouter } from "./seo-agent/routes/index";
@@ -53,6 +56,11 @@ import {
 import { measureDueChanges } from "./seo-agent/services/change-impact.service.js";
 import { weeklyConsolidationSuggestions } from "./seo-agent/orchestrators/weekly_consolidation.js";
 import { snapshotKeywordRanks } from "./seo-agent/services/rank-history.service.js";
+import { syncProfiles, syncInsights, syncReviews, draftWeeklyPosts, runReviewAsks } from "./seo-agent/gbp/gbp.jobs.js";
+import { runWeek as runTrendWeek } from "./seo-agent/trends/trends.job.js";
+import { runWeek as runSocialWeek } from "./seo-agent/social/social.service.js";
+import { runDay as runCommunityDay } from "./seo-agent/community/community.service.js";
+import { runWeekly as runLearnWeekly } from "./seo-agent/learn/learn.service.js";
 
 // ── Scheduled jobs ────────────────────────────────────────────────────
 // These call Claude, DataForSEO and publish to WordPress. Set CRON_ENABLED=false
@@ -60,151 +68,63 @@ import { snapshotKeywordRanks } from "./seo-agent/services/rank-history.service.
 const CRON_ENABLED = process.env.CRON_ENABLED !== "false";
 console.log(`[startup] scheduled jobs ${CRON_ENABLED ? "ENABLED" : "disabled (CRON_ENABLED=false)"}`);
 
-function scheduleJob(...args: Parameters<typeof cron.schedule>): void {
-  if (CRON_ENABLED) cron.schedule(...args);
-}
+// Every job goes through the Step 0b runner (seo-agent/jobs/runner.ts): MySQL lock per job (one run across
+// instances), noOverlap, a seo_job_run row per run, Slack alert on failure or a missed run, and the monthly
+// Claude / DataForSEO caps (SEO_CAP_CLAUDE_INR, SEO_CAP_DFS_INR). Times are IST. A job that is off is still
+// listed on the Jobs page with the reason.
+const OFF_CRON = "CRON_ENABLED=false";
+const flag = (name: string) => process.env[name] === "on";
+const job = (key: string, name: string, expr: string, fn: () => Promise<unknown>, needs?: string) =>
+  defineJob(key, name, expr, fn, {
+    on: CRON_ENABLED && (!needs || flag(needs)),
+    off: !CRON_ENABLED ? OFF_CRON : needs ? `${needs} is not on` : null,
+  });
 
-scheduleJob(
-  "0 8 * 1,4,7,10 1,3,5",
-  () => {
-    dailyWPPagesTasks();
-  },
-  {
-    timezone: "IST",
-    name: "Daily WP Pages Meta Checker",
-  },
-);
-
-scheduleJob(
-  "30 8 * * 1",
-  () => {
-    weeklyTasks();
-  },
-  {
-    timezone: "IST",
-    name: "Weekly Tasks",
-  },
-);
-
-scheduleJob(
-  "45 7 * * 1",
-  () => {
-    weeklySitemapAdsTasks();
-  },
-  {
-    timezone: "IST",
-    name: "Weekly Sitemaps-Ads Tasks",
-  },
-);
-
-scheduleJob(
-  "0 10 * * 1",
-  () => {
-    weeklyBacklinksMonitorTasks();
-  },
-  {
-    timezone: "IST",
-    name: "Weekly Backlink Monitor Tasks",
-  },
-);
-
-scheduleJob(
-  "0 7 1 * *",
-  () => {
-    updateNewKeywordsToFalse();
-    monthlyDiscovery();
-  },
-  {
-    timezone: "IST",
-    name: "Monthly Discovery",
-  },
-);
-
-// scheduleJob(
-//   "30 7 1 * *",
-//   () => {
-//     opportunityContentGeneration();
-//   },
-//   {
-//     timezone: "IST",
-//     name: "Page Generation from opportunity",
-//   },
-// );
-
-scheduleJob(
-  "0 8 1 * *",
-  () => {
-    monthlyAudit();
-  },
-  {
-    timezone: "IST",
-    name: "Monthly Audit",
-  },
-);
-
-scheduleJob(
-  "0 9 * * 1",
-  async () => {
-    await weeklyPageChecker();
-    await weeklyPerformanceCheck();
-    await weeklyConsolidationSuggestions();
-  },
-  {
-    timezone: "IST",
-    name: "Weekly Page and Performance Checker",
-  },
-);
-
-scheduleJob(
-  "0 10 * * *",
-  async () => {
-    await dailyTechnicalAudit();
-    await dailyOpportunityTasks();
-  },
-  {
-    timezone: "IST",
-    name: "Daily Technical SEO Audit and Opportunity Tasks",
-  },
-);
-
-scheduleJob(
-  "0 18 * * *",
-  () => {
-    checkPageContents();
-  },
-  {
-    timezone: "IST",
-    name: "Check Page Contents",
-  },
-);
-
+job("wp_pages_meta", "Daily WP Pages Meta Checker", "0 8 * 1,4,7,10 1,3,5", () => dailyWPPagesTasks());
+job("weekly_tasks", "Weekly Tasks", "30 8 * * 1", () => weeklyTasks());
+job("weekly_sitemaps_ads", "Weekly Sitemaps-Ads Tasks", "45 7 * * 1", () => weeklySitemapAdsTasks());
+job("weekly_backlinks", "Weekly Backlink Monitor Tasks", "0 10 * * 1", () => weeklyBacklinksMonitorTasks());
+job("monthly_discovery", "Monthly Discovery", "0 7 1 * *", async () => {
+  await updateNewKeywordsToFalse(); // before discovery marks this month's new keywords (was a race)
+  await monthlyDiscovery();
+});
+// Page generation from opportunities (monthly_opportunity_content) stays off, as before.
+void opportunityContentGeneration;
+job("monthly_audit", "Monthly Audit", "0 8 1 * *", () => monthlyAudit());
+job("weekly_page_performance", "Weekly Page and Performance Checker", "0 9 * * 1", async () => {
+  await weeklyPageChecker();
+  await weeklyPerformanceCheck();
+  await weeklyConsolidationSuggestions();
+});
+job("daily_audit_opportunities", "Daily Technical SEO Audit and Opportunity Tasks", "0 10 * * *", async () => {
+  await dailyTechnicalAudit();
+  await dailyOpportunityTasks();
+});
+job("check_page_contents", "Check Page Contents", "0 18 * * *", () => checkPageContents());
 // Weekly ranking history — after the Monday 08:30 weekly job has refreshed keyword positions
-scheduleJob(
-  "0 12 * * 1",
-  () => {
-    snapshotKeywordRanks().catch((err) =>
-      console.error("[rank-history] snapshot job failed:", err),
-    );
-  },
-  {
-    timezone: "IST",
-    name: "Weekly Keyword Rank Snapshot",
-  },
-);
-
+job("rank_snapshot", "Weekly Keyword Rank Snapshot", "0 12 * * 1", () => snapshotKeywordRanks());
 // Before/after Search Console results for published changes (28 days after + GSC lag)
-scheduleJob(
-  "30 6 * * *",
-  () => {
-    measureDueChanges().catch((err) =>
-      console.error("[change-impact] measure job failed:", err),
-    );
-  },
-  {
-    timezone: "IST",
-    name: "Measure Change Impact",
-  },
-);
+job("measure_change_impact", "Measure Change Impact", "30 6 * * *", () => measureDueChanges());
+
+// ── Google Business Profile engine (L5) — needs server migration 20261229003; review asks message clients.
+const GBP_REVIEW_ASKS = flag("GBP_ENGINE") && flag("GBP_REVIEW_ASKS");
+console.log(`[startup] GBP engine ${flag("GBP_ENGINE") ? "on" : "off (GBP_ENGINE)"}, review asks ${GBP_REVIEW_ASKS ? "on" : "off (GBP_REVIEW_ASKS)"}`);
+job("gbp_profiles", "GBP profile sync + health", "30 6 * * *", () => syncProfiles(), "GBP_ENGINE");
+job("gbp_insights", "GBP daily insights", "0 7 * * *", () => syncInsights(), "GBP_ENGINE");
+job("gbp_reviews", "GBP reviews, reply drafts, low-rating alerts", "15 8-21 * * *", () => syncReviews(), "GBP_ENGINE");
+job("gbp_posts", "GBP weekly post drafts", "0 8 * * 1", () => draftWeeklyPosts(), "GBP_ENGINE");
+defineJob("gbp_review_asks", "GBP review asks + reminders", "0 11 * * *", () => runReviewAsks(), {
+  on: CRON_ENABLED && GBP_REVIEW_ASKS,
+  off: !CRON_ENABLED ? OFF_CRON : "GBP_ENGINE and GBP_REVIEW_ASKS must both be on",
+});
+
+// Trend watch (L7t, SQL 007), social queue (L7a, SQL 008), community finder (L7b, SQL 009), learn weekly (L8, SQL 010).
+job("trend_watch", "Trend watch weekly brief", "0 7 * * 1", () => runTrendWeek(), "TREND_WATCH");
+job("social_queue", "Social queue weekly drafts", "30 7 * * 1", () => runSocialWeek(), "SOCIAL_QUEUE");
+job("community_finder", "Community finder daily", "0 8 * * *", () => runCommunityDay(), "COMMUNITY_FINDER");
+job("learn_weekly", "Learn weekly report", "0 9 * * 1", () => runLearnWeekly(), "LEARN_WEEKLY");
+
+startWatchdog();
 
 // ── CORS — allow DASHBOARD_URL explicitly; in dev allow any localhost port
 //    so Next.js hot-reload port changes never break the dashboard
@@ -285,7 +205,8 @@ app.get("/health", async (_req: Request, res: Response) => {
 });
 
 // ── POST /emit — called by MCP servers / orchestrators ────────────────
-app.post("/emit", (req: Request, res: Response) => {
+// Server-to-server only (x-internal-token): without it anyone could broadcast to dashboards.
+app.post("/emit", requireInternalToken, (req: Request, res: Response) => {
   const { event, data } = req.body as { event?: string; data?: unknown };
   if (!event) {
     res.status(400).json({ success: false, error: "event is required" });
@@ -296,6 +217,24 @@ app.post("/emit", (req: Request, res: Response) => {
 });
 
 // ── Socket.io ─────────────────────────────────────────────────────────
+// Step 0 (G2, 29-Dec-2026): a connection needs a valid web login token (handshake auth.token,
+// an Authorization: Bearer header, or the web "token" cookie) AND SEO dashboard access
+// (read from user access, read only; ADMIN always). Otherwise it is refused.
+io.use(async (socket, next) => {
+  try {
+    const h = socket.handshake;
+    const bearer = String(h.headers.authorization ?? "").startsWith("Bearer ") ? String(h.headers.authorization).slice(7) : null;
+    const cookie = /(?:^|;\s*)token=([^;]+)/.exec(String(h.headers.cookie ?? ""))?.[1];
+    const raw = (typeof h.auth?.token === "string" && h.auth.token) || bearer || (cookie ? decodeURIComponent(cookie) : null);
+    const user = verifyWebToken(raw);
+    if (!user) return next(new Error("unauthorized"));
+    if (!(await hasForm(user, SEO_ACCESS))) return next(new Error("forbidden"));
+    socket.data.userId = user.userId;
+    next();
+  } catch {
+    next(new Error("unauthorized"));
+  }
+});
 io.on("connection", (socket) => {
   console.log(`[socket] connected: ${socket.id}`);
   socket.on("disconnect", () =>

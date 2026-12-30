@@ -1,3 +1,4 @@
+import { bandCondition, hasPageCondition } from "../services/overview-rules.js";
 import { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { Keyword, KeywordJSON } from "../models/keywords.model.js";
 import { Page } from "../models/page.model.js";
@@ -93,6 +94,13 @@ export async function listKeywords(filters: {
   site_id?: number;
   is_new?: boolean;
   keyword?: string;
+  /** L6 tags (migration 006): a city name, or "none" for keywords with no city */
+  city?: string;
+  intent?: string;
+  source?: string;
+  /** Step 10: position band ("1-3" | "4-10" | "11-20" | "21+" | "none") and has page ("yes" | "no") */
+  band?: string;
+  has_page?: string;
   limit?: number;
   offset?: number;
   sort_by?: string;
@@ -118,6 +126,24 @@ export async function listKeywords(filters: {
     conditions.push("k.keyword LIKE ?");
     params.push(`%${filters.keyword}%`);
   }
+  if (filters.city === "none") {
+    conditions.push("k.city IS NULL");
+  } else if (filters.city) {
+    conditions.push("k.city = ?");
+    params.push(filters.city);
+  }
+  if (filters.intent) {
+    conditions.push("k.intent = ?");
+    params.push(filters.intent);
+  }
+  if (filters.source) {
+    conditions.push("k.source = ?");
+    params.push(filters.source);
+  }
+  const band = bandCondition(filters.band);
+  if (band) conditions.push(band);
+  const hasPage = hasPageCondition(filters.has_page);
+  if (hasPage) conditions.push(hasPage);
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
   const limit = Math.min(filters.limit ?? 20, 100);

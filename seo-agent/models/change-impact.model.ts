@@ -8,7 +8,7 @@ import { pool } from "../../db.js";
  * before and the 28 days after it went live. A canonical change touches several
  * URLs, so it gets one row per URL.
  */
-export type ChangeSourceType = "approval" | "page_content" | "opportunity";
+export type ChangeSourceType = "approval" | "page_content" | "opportunity" | "merge_task";
 export type ChangeImpactStatus = "waiting" | "measured" | "failed";
 
 export interface ChangeImpact extends RowDataPacket {

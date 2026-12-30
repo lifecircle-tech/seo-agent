@@ -7,6 +7,14 @@ export interface Keyword extends RowDataPacket {
   site_id: number;                       // INT
   is_new: boolean;                       // BOOLEAN
   keyword: string;                       // VARCHAR(512)
+  // L6 tags (migrations/006_lead_gap.sql); undefined until that SQL runs
+  city?: string | null;
+  intent?: string | null;
+  intended_page_url?: string | null;
+  source?: string;
+  city_manual?: number;
+  intent_manual?: number;
+  page_manual?: number;
   clicks: number | null;                 // BIGINT
   impressions: number | null;            // BIGINT
   search_volume: number | null;          // BIGINT

@@ -1,3 +1,4 @@
+import { syncFaqSchema } from "../services/faq-schema.js";
 import { Router, Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { Server as SocketIOServer } from "socket.io";
@@ -12,8 +13,11 @@ import {
   rejectPageContent,
   createdPageContent,
   updatedPageContent,
+  getPageContentById,
 } from "../controllers/page-content.controller.js";
+import { claimsCheck, type ClaimFlag } from "../lead-gap/lead-gap.rules.js";
 import { AuthRequest, requireAuth } from "../../middleware/auth.middleware.js";
+import { requireForm, SEO_APPROVE } from "../../middleware/seo-access.js";
 import { logger } from "../utils/logger.js";
 import { recordChange } from "../services/change-impact.service.js";
 import { verifyPageUpdate } from "../services/page-content.service.js";
@@ -42,11 +46,35 @@ async function liveMatchProblem(id: string): Promise<{ error: string; matchPerce
   }
 }
 
+/**
+ * Health-claims check (R5 / L6-7): the sentences in the suggested content, title and description
+ * that state a dose, a diagnosis, a cure or a guaranteed outcome (or say "salary"). Only editing
+ * the content clears them; there is no override.
+ */
+async function claimFlags(id: string): Promise<ClaimFlag[] | null> {
+  const record = await getPageContentById(id);
+  if (!record) return null;
+  const meta: any = record.page_meta_details ?? {};
+  return claimsCheck(record.content, meta.page_title, meta.meta_description);
+}
+
+async function claimsProblem(id: string): Promise<{ error: string; flags: ClaimFlag[] } | null> {
+  const flags = await claimFlags(id);
+  if (!flags?.length) return null;
+  return {
+    flags,
+    error:
+      `The content makes ${flags.length} health claim(s). Edit the flagged sentence(s) in the suggested content, ` +
+      `publish the edited text on the website, then mark it again.`,
+  };
+}
+
 export function pageContentRouter(io: SocketIOServer): Router {
   const router = Router();
 
   // POST /content
-  router.post("/", async (req: Request, res: Response) => {
+  // Step 0 (G3): was open to anyone; the UI sends its login token, server-to-server calls the internal token
+  router.post("/", requireAuth, async (req: Request, res: Response) => {
     try {
       const data = req.body;
       if (!data.site_id || !data.url) {
@@ -100,18 +128,32 @@ export function pageContentRouter(io: SocketIOServer): Router {
         sort_dir:
           sort_dir === "asc" ? "asc" : sort_dir === "desc" ? "desc" : undefined,
       });
-      res.json({ success: true, ...result });
+      // Health-claims flags (L6-7) on each row, so the screen can show them before Mark published
+      const pages = ((result as any).pages ?? []).map((p: any) => ({
+        ...p,
+        claims: claimsCheck(p.content, p.page_meta_details?.page_title, p.page_meta_details?.meta_description),
+      }));
+      res.json({ success: true, ...result, pages });
     } catch (err) {
       logger.error("[page-content] list error:", err);
       res.status(500).json({ success: false, error: "Database error" });
     }
   });
 
-  // PATCH /content/:id/content
-  router.patch(
-    "/:id/content",
-    requireAuth,
-    async (req: Request, res: Response) => {
+  // GET /content/:id/check: health-claims flags for the suggested content
+  router.get("/:id/check", requireAuth, async (req: Request, res: Response) => {
+    try {
+      const flags = await claimFlags(req.params.id);
+      if (!flags) return res.status(404).json({ success: false, error: "Record not found" });
+      res.json({ success: true, flags });
+    } catch (err) {
+      logger.error("[page-content] check error:", err);
+      res.status(500).json({ success: false, error: "Database error" });
+    }
+  });
+
+  // PATCH (or POST) /content/:id/content: a person edits the suggested content (e.g. to clear health-claim flags)
+  const editContent = async (req: Request, res: Response) => {
       try {
         const { content, reasoning } = req.body;
         if (!content)
@@ -135,8 +177,9 @@ export function pageContentRouter(io: SocketIOServer): Router {
         logger.error("[page-content] update content error:", err);
         res.status(500).json({ success: false, error: "Database error" });
       }
-    },
-  );
+  };
+  router.patch("/:id/content", requireAuth, editContent);
+  router.post("/:id/content", requireAuth, editContent);
 
   /**
    * @deprecated
@@ -173,10 +216,14 @@ export function pageContentRouter(io: SocketIOServer): Router {
   router.post(
     "/:id/created",
     requireAuth,
+    requireForm(SEO_APPROVE),
     async (req: Request, res: Response) => {
       try {
         const { userId } = (req as AuthRequest).user!;
         const { remark } = req.body;
+
+        const claims = await claimsProblem(req.params.id);
+        if (claims) return res.status(409).json({ success: false, ...claims });
 
         const notLive = await liveMatchProblem(req.params.id);
         if (notLive) return res.status(409).json({ success: false, ...notLive });
@@ -199,6 +246,9 @@ export function pageContentRouter(io: SocketIOServer): Router {
           urls: [record.url],
         });
 
+        // Step 9: FAQPage schema from the live page (best effort, never blocks the answer).
+        void syncFaqSchema(record.site_id, record.url).then((r) => logger.info(`[page-content] ${record.url}: ${r}`));
+
         io.emit("content:updated", record);
         res.json({ success: true, record });
       } catch (err) {
@@ -212,10 +262,14 @@ export function pageContentRouter(io: SocketIOServer): Router {
   router.post(
     "/:id/updated",
     requireAuth,
+    requireForm(SEO_APPROVE),
     async (req: Request, res: Response) => {
       try {
         const { userId } = (req as AuthRequest).user!;
         const { remark } = req.body;
+
+        const claims = await claimsProblem(req.params.id);
+        if (claims) return res.status(409).json({ success: false, ...claims });
 
         const notLive = await liveMatchProblem(req.params.id);
         if (notLive) return res.status(409).json({ success: false, ...notLive });
@@ -238,6 +292,9 @@ export function pageContentRouter(io: SocketIOServer): Router {
           urls: [record.url],
         });
 
+        // Step 9: FAQPage schema from the live page (best effort, never blocks the answer).
+        void syncFaqSchema(record.site_id, record.url).then((r) => logger.info(`[page-content] ${record.url}: ${r}`));
+
         io.emit("content:updated", record);
         res.json({ success: true, record });
       } catch (err) {
@@ -251,6 +308,7 @@ export function pageContentRouter(io: SocketIOServer): Router {
   router.post(
     "/:id/reject",
     requireAuth,
+    requireForm(SEO_APPROVE),
     async (req: Request, res: Response) => {
       try {
         const { userId } = (req as AuthRequest).user!;

@@ -189,7 +189,10 @@ const SCHEDULED_TASK_PROMPT: Partial<Record<AgentRunTrigger, string>> = {
 
 export async function connectMcp() {
   const serverUrl = new URL(mcp_url);
-  const transport = new StreamableHTTPClientTransport(serverUrl);
+  // /mcp requires INTERNAL_API_TOKEN (x-internal-token): its tools read patient and payment data.
+  const transport = new StreamableHTTPClientTransport(serverUrl, {
+    requestInit: { headers: { "x-internal-token": process.env.INTERNAL_API_TOKEN ?? "" } },
+  });
 
   const mcpClient = new Client(
     { name: "mcp-server-template", version: "0.1.0" },

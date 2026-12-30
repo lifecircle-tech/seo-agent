@@ -1,3 +1,4 @@
+import { assertBudget } from "../../jobs/budget.js";
 import * as cheerio from "cheerio";
 import Anthropic from "@anthropic-ai/sdk";
 import {
@@ -24,6 +25,7 @@ async function callWithRetry(
   action: string = "seo.link_structure",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
+  await assertBudget("claude");
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
       const startedAt = Date.now();

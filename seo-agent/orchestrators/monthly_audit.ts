@@ -1,3 +1,4 @@
+import { jobSites } from "../services/job-sites.js";
 import {
   Message,
   MessageCreateParamsNonStreaming,
@@ -417,7 +418,7 @@ export async function monthlyAudit() {
   );
 
   // const site = sites[0];
-  for (const site of sites.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of sites.filter((s) => jobSites().includes(s.site_id))) {
     try {
       await runMonthlyAudit(site.site_id, site.domain);
     } catch (exc: any) {

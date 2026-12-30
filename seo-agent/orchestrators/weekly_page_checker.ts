@@ -1,3 +1,4 @@
+import { jobSites } from "../services/job-sites.js";
 import * as dotenv from "dotenv";
 import { logger } from "../utils/logger.js";
 
@@ -294,7 +295,7 @@ export async function weeklyPageChecker() {
 
   const summaries = [];
 
-  for (const site of sites.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of sites.filter((s) => jobSites().includes(s.site_id))) {
     try {
       // Use the site's industry as the service category (e.g. "elder care", "physiotherapy")
       // const service = site.industry ?? "services";

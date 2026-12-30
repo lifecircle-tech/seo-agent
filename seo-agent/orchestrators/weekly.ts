@@ -1,3 +1,5 @@
+import { jobSites } from "../services/job-sites.js";
+import { assertBudget } from "../jobs/budget.js";
 import { randomUUID } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import {
@@ -117,6 +119,7 @@ async function callWithRetry(
   action: string = "seo.weekly_report",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
+  await assertBudget("claude");
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
@@ -737,7 +740,7 @@ export async function weeklyTasks() {
   );
 
   // Run pipeline for each configured site
-  for (const site of sitesConfig.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of sitesConfig.filter((s) => jobSites().includes(s.site_id))) {
     await runWeeklyTasks(site.site_id);
   }
 }

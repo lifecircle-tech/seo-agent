@@ -1,3 +1,4 @@
+import { indexingAllowed, INDEXING_SKIPPED } from "../../services/indexing-policy.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { google } from "googleapis";
@@ -349,8 +350,10 @@ export async function pingNewPages(
       bing_status: "error",
     };
 
-    // ── GSC Indexing API ────────────────────────────────────────────
-    if (indexingToken) {
+    // ── GSC Indexing API (step 9c: job / livestream pages only) ─────
+    if (!indexingAllowed(url)) {
+      result.gsc_error = INDEXING_SKIPPED;
+    } else if (indexingToken) {
       try {
         const gscRes = await fetch(
           "https://indexing.googleapis.com/v3/urlNotifications:publish",

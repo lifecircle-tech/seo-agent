@@ -99,6 +99,13 @@ function statusFrom(stopReason: unknown): string {
 
 let lastWarnAt = 0;
 
+/** Step 0b monthly caps: told about every call (any feature) before the AI_USAGE_LOG switch is read. */
+type UsageListener = (feature: string, model: string | null, cols: ReturnType<typeof usageColumns>) => void;
+let listener: UsageListener | null = null;
+export function setAiUsageListener(fn: UsageListener | null) {
+  listener = fn;
+}
+
 /** Fire-and-forget. Resolves true when the row went in; never rejects. */
 export function recordAiUsage(entry: AiUsageEntry): Promise<boolean> {
   return write(entry).catch((err) => {
@@ -112,6 +119,14 @@ export function recordAiUsage(entry: AiUsageEntry): Promise<boolean> {
 }
 
 async function write(entry: AiUsageEntry): Promise<boolean> {
+  if (listener && entry && entry.feature) {
+    try {
+      const r = entry.response || null;
+      listener(String(entry.feature), normaliseModel((r && r.model) || entry.model), usageColumns(r ? r.usage : entry.usage));
+    } catch {
+      /* the listener must never stop logging */
+    }
+  }
   if (String(process.env.AI_USAGE_LOG || "").toLowerCase() === "off") return false;
   if (!entry || !entry.action || !entry.feature) return false;
   const res = entry.response || null;

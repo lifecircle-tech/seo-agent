@@ -16,6 +16,7 @@ import { runPageContentAgent } from "../services/page-content.service.js";
 import { logger } from "../utils/logger.js";
 import { isUrlRedirected } from "../../libs/functions.js";
 import { recordChange } from "../services/change-impact.service.js";
+import { GBP_TYPES, publishGbp } from "../gbp/gbp.publish.js";
 
 // ── Row serialiser ────────────────────────────────────────────────────
 function toJSON(row: Approval): ApprovalJSON {
@@ -185,91 +186,97 @@ export async function getApprovalById(
 }
 
 // ── APPROVE ───────────────────────────────────────────────────────────
+/**
+ * Step 0 (29-Dec-2026): approving is safe against double clicks and honest about failures.
+ *  - The row is claimed first (status 'publishing', only from pending / deferred / publish_failed),
+ *    so two clicks publish once.
+ *  - Deferred items can still be approved later (the status decides, not actioned_by).
+ *  - A WordPress write that fails leaves the item in 'publish_failed' with the error in remark;
+ *    Retry (retryApproval) publishes the stored content again. Change tracking starts only on success.
+ */
+export const APPROVABLE = ["pending", "deferred"];
+const RETRYABLE = ["publish_failed"];
+
 export async function approveApproval(
   id: string,
   actionedBy: string,
   editedContent?: Record<string, unknown>,
 ): Promise<ApprovalJSON | null> {
+  return publishApproval(id, actionedBy, APPROVABLE, editedContent);
+}
+
+/** Retry a 'publish_failed' item with the content stored when it was approved. */
+export async function retryApproval(id: string, actionedBy: string): Promise<ApprovalJSON | null> {
+  return publishApproval(id, actionedBy, RETRYABLE);
+}
+
+async function publishApproval(
+  id: string,
+  actionedBy: string,
+  fromStatuses: string[],
+  editedContent?: Record<string, unknown>,
+): Promise<ApprovalJSON | null> {
   const approval = await getApprovalById(id);
   if (!approval) return null;
+  if (!fromStatuses.includes(approval.status)) return approval;
+  const previous = approval.status;
 
-  if (approval.actioned_by) return approval;
-
-  // Use editedContent if provided, otherwise use the suggested AI-generated content
-  const contentToStore = editedContent ?? approval.updated_content;
-
-  const [result] = await pool.query<ResultSetHeader>(
-    `UPDATE approvals
-     SET status = 'approved', actioned_at = NOW(3), actioned_by = ?, updated_content = ?
-     WHERE id = ?`,
-    [actionedBy, JSON.stringify(contentToStore), id],
-  );
-
-  if (result.affectedRows === 0) return null;
-
-  // Publish what was approved: the human-edited content when "Edit & Approve" was
-  // used. (Previously this read approval.updated_content, which was loaded before
-  // the UPDATE above, so edits were saved but the unedited AI version was published.)
-  const approvedContent = (contentToStore ?? undefined) as
-    | Record<string, any>
-    | undefined;
-
-  // If the approved item is a meta_rewrite, push the change to WordPress.
-  if (approval.type === "meta_rewrite") {
-    const c = {
-      ...(approval.original_content ?? {}),
-      ...(approvedContent ?? {}),
-    } as {
-      // Use updated_content if present, else original
-      url?: string;
-      suggested_title?: string;
-      suggested_description?: string;
-    };
-
-    if (approval.original_content.url) {
-      const isRedirected = await isUrlRedirected(approval.original_content.url);
-      if (!isRedirected) {
-        runPageContentAgent(id);
-      }
-    }
-
-    logger.debug("Updating WordPress Meta...", c);
-    if ((c.url || approval.original_content.url) && c.suggested_title && c.suggested_description) {
-      logger.debug("Check condition Passed");
-      const wpResult = await updatePageMeta(
-        approval.site_id,
-        c.url || approval.original_content.url,
-        c.suggested_title,
-        c.suggested_description,
+  // GBP items (L5) publish to Google BEFORE they are marked approved: if Google refuses or a rule
+  // blocks it (claims check, privacy check, 1-2 star reply waiting for the CM) the item goes back
+  // to where it was and publishGbp throws ApprovalBlockedError for the route to show.
+  if (GBP_TYPES.includes(approval.type)) {
+    const [claim] = await pool.query<ResultSetHeader>(
+      "UPDATE approvals SET status = 'publishing' WHERE id = ? AND status = ?",
+      [id, previous],
+    );
+    if (claim.affectedRows === 0) return getApprovalById(id);
+    // The edit modal sends only the edited fields (reply, summary, title): keep the rest (profile, review).
+    const merged = { ...(approval.updated_content ?? {}), ...(editedContent ?? {}) } as Record<string, any>;
+    try {
+      const note = await publishGbp(approval.type, merged);
+      await pool.query(
+        `UPDATE approvals SET status = 'approved', actioned_at = NOW(3), actioned_by = ?, updated_content = ?, remark = ?
+         WHERE id = ? AND status = 'publishing'`,
+        [actionedBy, JSON.stringify(merged), note, id],
       );
-
-      if (!wpResult.ok) {
-        logger.error(
-          `[approveApproval] WordPress update failed for approval ${id}:`,
-          wpResult.error,
-        );
-      } else {
-        logger.info(
-          `[approveApproval] WordPress meta updated for ${c.url} (approval ${id})`,
-        );
-      }
-    } else {
-      logger.debug("Check condition failed", c);
+    } catch (err) {
+      await pool.query("UPDATE approvals SET status = ? WHERE id = ? AND status = 'publishing'", [previous, id]);
+      throw err;
     }
-  } else if (approval.type === "canonical") {
-    type CanonicalUpdate = { id: number; canonical_url: string };
-    let items = [] as CanonicalUpdate[];
-    let canonical_url = approvedContent?.recommended_primary_url;
-
-    for (let url of approvedContent?.competing_urls ?? []) {
-      const page = await getWPPageDetails(approval.site_id, url);
-      items.push({ id: page?.id, canonical_url } as CanonicalUpdate);
-    }
-
-    await bulkUpdateCanonicalURL(approval.site_id, items);
+    return getApprovalById(id);
   }
 
-  // Track before/after Search Console results for the published change
+  // Use editedContent if provided, otherwise the stored (AI or earlier edited) content
+  const contentToStore = (editedContent ?? approval.updated_content) as Record<string, any> | null;
+  const [claim] = await pool.query<ResultSetHeader>(
+    `UPDATE approvals SET status = 'publishing', actioned_at = NOW(3), actioned_by = ?, updated_content = ?
+     WHERE id = ? AND status = ?`,
+    [actionedBy, JSON.stringify(contentToStore), id, previous],
+  );
+  if (claim.affectedRows === 0) return getApprovalById(id);
+
+  let failure: string | null = null;
+  try {
+    failure = await publishToSite(approval, contentToStore ?? undefined);
+  } catch (err: any) {
+    failure = `Publishing failed: ${String(err?.message ?? err)}`;
+  }
+
+  if (failure) {
+    logger.error(`[approveApproval] publish failed for approval ${id}: ${failure}`);
+    await pool.query(
+      "UPDATE approvals SET status = 'publish_failed', remark = ? WHERE id = ? AND status = 'publishing'",
+      [failure.slice(0, 250), id],
+    );
+    return getApprovalById(id);
+  }
+
+  await pool.query(
+    "UPDATE approvals SET status = 'approved', remark = NULL WHERE id = ? AND status = 'publishing'",
+    [id],
+  );
+
+  // Track before/after results only for a change that really went live
   if (approval.type === "meta_rewrite" || approval.type === "canonical") {
     await recordChange({
       site_id: approval.site_id,
@@ -278,15 +285,57 @@ export async function approveApproval(
       change_type: approval.type,
       urls:
         approval.type === "meta_rewrite"
-          ? [approvedContent?.url ?? approval.original_content?.url]
-          : [
-              approvedContent?.recommended_primary_url,
-              ...(approvedContent?.competing_urls ?? []),
-            ],
+          ? [contentToStore?.url ?? approval.original_content?.url]
+          : [contentToStore?.recommended_primary_url, ...(contentToStore?.competing_urls ?? [])],
     });
   }
+  return getApprovalById(id);
+}
 
-  return approval;
+/**
+ * Writes an approved item to WordPress. Returns null when done (or nothing to write), else the
+ * reason it failed, for the 'publish_failed' remark.
+ */
+async function publishToSite(approval: ApprovalJSON, approvedContent?: Record<string, any>): Promise<string | null> {
+  if (approval.type === "meta_rewrite") {
+    const c = { ...(approval.original_content ?? {}), ...(approvedContent ?? {}) } as {
+      url?: string;
+      suggested_title?: string;
+      suggested_description?: string;
+    };
+    const url = c.url || approval.original_content?.url;
+    if (!url || !c.suggested_title || !c.suggested_description) {
+      return "Nothing to publish: the page URL, title or description is missing.";
+    }
+    const wpResult = await updatePageMeta(approval.site_id, url, c.suggested_title, c.suggested_description);
+    if (!wpResult.ok) return `WordPress: ${(wpResult as { error: string }).error}`;
+    logger.info(`[approveApproval] WordPress meta updated for ${url} (approval ${approval.id})`);
+    // Page copy review for the same page (as before), only once the meta is live
+    if (approval.original_content?.url && !(await isUrlRedirected(approval.original_content.url))) {
+      runPageContentAgent(approval.id);
+    }
+    return null;
+  }
+
+  if (approval.type === "canonical") {
+    const canonical_url = approvedContent?.recommended_primary_url;
+    const items: { id: number; canonical_url: string }[] = [];
+    for (const url of approvedContent?.competing_urls ?? []) {
+      const page = await getWPPageDetails(approval.site_id, url);
+      if (!page?.id) return `WordPress: page not found for ${url}`;
+      items.push({ id: Number(page.id), canonical_url });
+    }
+    if (!items.length || !canonical_url) return "Nothing to publish: no competing pages or no main page.";
+    const out: any = await bulkUpdateCanonicalURL(approval.site_id, items);
+    if (out?.ok === false) return `WordPress: ${out.error}`;
+    const results: any[] = Array.isArray(out?.data) ? out.data : Array.isArray(out?.data?.results) ? out.data.results : [];
+    const bad = results.filter((r) => !r?.success);
+    if (!results.length) return "WordPress gave no result for the canonical update.";
+    if (bad.length) return `WordPress: ${bad.length} of ${results.length} pages not updated (${bad[0]?.error ?? "error"})`;
+    return null;
+  }
+
+  return null;
 }
 
 // ── REJECT ────────────────────────────────────────────────────────────
@@ -299,15 +348,15 @@ export async function rejectApproval(
   const approval = await getApprovalById(id);
   if (!approval) return null;
 
-  if (approval.actioned_by) return approval;
+  if (![...APPROVABLE, ...RETRYABLE].includes(approval.status)) return approval;
 
   const [result] = await pool.query<ResultSetHeader>(
     `UPDATE approvals
      SET status = 'rejected', actioned_at = NOW(3), actioned_by = ?, reject_reason = ?, remark = ?
-     WHERE id = ?`,
+     WHERE id = ? AND status IN ('pending', 'deferred', 'publish_failed')`,
     [actionedBy, reason, remark, id],
   );
-  if (result.affectedRows === 0) return null;
+  if (result.affectedRows === 0) return getApprovalById(id);
   return getApprovalById(id);
 }
 
@@ -332,9 +381,10 @@ export async function deferApproval(
   actionedBy: string,
 ): Promise<ApprovalJSON | null> {
   const [result] = await pool.query<ResultSetHeader>(
-    "UPDATE approvals SET status = 'deferred', actioned_at = NOW(3), actioned_by = ? WHERE id = ?",
+    "UPDATE approvals SET status = 'deferred', actioned_at = NOW(3), actioned_by = ? WHERE id = ? AND status = 'pending'",
     [actionedBy, id],
   );
-  if (result.affectedRows === 0) return null;
+  // Not pending (already actioned, or another click won): return it as it is
+  if (result.affectedRows === 0) return getApprovalById(id);
   return getApprovalById(id);
 }

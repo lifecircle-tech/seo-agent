@@ -210,6 +210,8 @@ export async function updatePageMeta(
         "Content-Type": "application/json",
       },
       body: JSON.stringify([
+        // status: plugin v1.3+ ignores it (the page keeps its own status, the post title is never
+        // changed). Still sent for sites on plugin <= 1.2, which would set a missing status to draft.
         { url: pageUrl, title, description, status: "publish" },
       ]),
     });

@@ -125,13 +125,18 @@ export function keywordsRouter(io: SocketIOServer): Router {
   // GET /keywords
   router.get("/", requireAuth, async (req: Request, res: Response) => {
     try {
-      const { site_id, is_new, keyword, limit, offset, sort_by, sort_dir } =
+      const { site_id, is_new, keyword, city, intent, source, band, has_page, limit, offset, sort_by, sort_dir } =
         req.query as Record<string, string>;
 
       const result = await listKeywords({
         site_id: site_id ? Number(site_id) : undefined,
         is_new: is_new !== undefined ? is_new === "true" : undefined,
         keyword: keyword ?? undefined,
+        city: city || undefined,
+        intent: intent || undefined,
+        source: source || undefined,
+        band: band || undefined,
+        has_page: has_page || undefined,
         limit: limit ? Number(limit) : undefined,
         offset: offset ? Number(offset) : undefined,
         sort_by: sort_by ?? undefined,

@@ -1,3 +1,5 @@
+import { linkList } from "../services/prompt-trim.js";
+import { assertBudget } from "../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   Message,
@@ -37,6 +39,7 @@ async function callWithRetry(
   action: string = "seo.page_content",
 ): Promise<Message> {
   let lastExc: Error = new Error("No attempts made");
+  await assertBudget("claude");
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
@@ -68,6 +71,9 @@ export async function analyseWithAI(
   keyword_performance: any[] = [],
   paa: any[] = [],
   site_pages: any[],
+  brand_facts: string,
+  insight_pack: string,
+  past_results = "No past results for this page or its keyword group yet.",
 ) {
   try {
     const client: Anthropic = new Anthropic({
@@ -82,7 +88,10 @@ export async function analyseWithAI(
     page_performance: JSON.stringify(page_performance),
     keyword_performance: JSON.stringify(keyword_performance),
     paa_questions: JSON.stringify(paa.map((q) => q.question)),
-    site_pages: JSON.stringify(site_pages),
+    site_pages: linkList(site_pages, [page_details?.url, page_details?.title, ...(page_details?.target_keywords ?? []), ...keyword_performance.map((k: any) => k?.keyword)].filter(Boolean)),
+    brand_facts,
+    insight_pack,
+    past_results,
   });
 
     const response = await callWithRetry(client, "step2", {
@@ -123,6 +132,9 @@ export async function analyseFAQwithAI(
   page_performance: any[] = [],
   keyword_performance: any[] = [],
   paa: any[] = [],
+  brand_facts: string,
+  insight_pack: string,
+  past_results = "No past results for this page or its keyword group yet.",
 ) {
   try {
     const client: Anthropic = new Anthropic({
@@ -137,6 +149,9 @@ export async function analyseFAQwithAI(
     page_performance: JSON.stringify(page_performance),
     keyword_performance: JSON.stringify(keyword_performance),
     paa_questions: JSON.stringify(paa.map((q) => q.question)),
+    brand_facts,
+    insight_pack,
+    past_results,
   });
 
     const response = await callWithRetry(client, "step2", {
