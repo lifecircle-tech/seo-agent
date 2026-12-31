@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   isClosingMessage,
   isTemplateButtonTap,
-  decideRoute,
+  answerFacts, caseSlackLine, dueLine, shouldOpenCaregiverTicket, decideRoute,
   isAfterHours,
   shouldAck,
   ackCooldownApplies,
@@ -519,4 +519,56 @@ test("PCA lead: the advisor owns a WhatsApp hand-off from a lead with no CM", ()
   assert.match(note, /\*Topic:\* new enquiry \(medium\)/);
   assert.match(note, /\*Madhavi replied:\* Hi Satish/);
   assert.match(note, /_Sree: please reply in the WhatsApp inbox\._$/);
+});
+
+test("answers from records: the new caregiver topics, and a client's refund already raised", () => {
+  for (const topic of ["my_attendance", "reward_status", "bank_account", "tds_status", "increment_review"] as const) {
+    assert.equal(lookupAudience(topic, "caregiver"), "caregiver");
+    assert.equal(decideRoute({ channel: "wa_business", senderType: "caregiver", classification: cls(topic), topicConfig: cfg(topic) }).route, "AUTO_ANSWER", topic);
+    assert.equal(decideRoute({ channel: "wa_business", senderType: "client", classification: cls(topic), topicConfig: cfg(topic) }).route, "HUMAN", topic);
+    // before the settings SQL is run, a person takes it
+    assert.equal(decideRoute({ channel: "wa_business", senderType: "caregiver", classification: cls(topic), topicConfig: undefined }).route, "HUMAN", topic);
+  }
+  assert.equal(lookupAudience("refund_status", "client"), "client");
+  assert.equal(decideRoute({ channel: "app_chat", senderType: "client", classification: cls("refund_status"), topicConfig: cfg("refund_status") }).route, "AUTO_ANSWER");
+  assert.equal(decideRoute({ channel: "wa_group", senderType: "client", classification: cls("refund_status"), topicConfig: cfg("refund_status") }).route, "HUMAN");
+  assert.equal(decideRoute({ channel: "app_chat", senderType: "client", classification: cls("money_dispute"), topicConfig: cfg("money_dispute") }).route, "HUMAN");
+});
+
+test("answer facts: the reason for the team is never given to the model that writes the reply", () => {
+  assert.deepEqual(answerFacts([1], null, null), [1]);
+  assert.deepEqual(answerFacts([1], "note", null), { records: [1], team_notice: "note" });
+  const f = answerFacts([1], null, "November 2026 payment was refused");
+  assert.deepEqual(f, { records: [1], our_team_will_also_look: true });
+});
+
+const ticket = (over = {}) => ({ ticket_id: 5, type_name: "monthly payment", owner_queue: "accounts", due_at: "2027-01-02T11:00:00+05:30", ...over });
+
+test("she names who replies and by when, in the person's language; never without a real date or in an emergency", () => {
+  assert.equal(dueLine("en", ticket()), "Our Accounts team will reply by Sat 2 Jan.");
+  assert.equal(dueLine("en", ticket({ owner_queue: "cm" })), "Your Care Manager will reply by Sat 2 Jan.");
+  assert.equal(dueLine("hinglish", ticket({ owner_queue: "caregiver_team" })), "Hamari team 2 Jan tak jawab denge.");
+  assert.match(dueLine("te", ticket())!, /2 Jan/);
+  assert.equal(dueLine("ta", ticket()), dueLine("en", ticket()));
+  assert.equal(dueLine("en", null), null);
+  assert.equal(dueLine("en", ticket({ due_at: null })), null);
+  assert.equal(dueLine("en", ticket(), true), null);
+});
+
+test("caregiver ticket: 1:1 hand-offs only, and not when the caregiver agent has the message", () => {
+  const human = decideRoute({ channel: "wa_business", senderType: "caregiver", classification: cls("leave_request", { route: "HUMAN" }), topicConfig: cfg("leave_request") });
+  const x = { channel: "wa_business" as const, senderType: "caregiver" as const, hpUniqueId: 501, decision: human, quiet: false };
+  assert.equal(shouldOpenCaregiverTicket(x), true);
+  assert.equal(shouldOpenCaregiverTicket({ ...x, quiet: true }), false);
+  assert.equal(shouldOpenCaregiverTicket({ ...x, quiet: true, decision: { ...human, urgent: true } }), true);
+  assert.equal(shouldOpenCaregiverTicket({ ...x, hpUniqueId: null }), false);
+  assert.equal(shouldOpenCaregiverTicket({ ...x, channel: "wa_group" }), false);
+  assert.equal(shouldOpenCaregiverTicket({ ...x, decision: { ...human, route: "AUTO_ANSWER" } }), false);
+});
+
+test("the team's line about a caregiver's ticket", () => {
+  assert.match(caseSlackLine({ result: { ticket: ticket(), existing: false } })!, /#5 \(monthly payment\) raised\. Our Accounts team will reply by Sat 2 Jan/);
+  assert.match(caseSlackLine({ result: { ticket: ticket(), existing: true } })!, /already open/);
+  assert.match(caseSlackLine({ result: null })!, /by hand/);
+  assert.equal(caseSlackLine({ result: { skipped: "leave dates not given yet" } }), null);
 });

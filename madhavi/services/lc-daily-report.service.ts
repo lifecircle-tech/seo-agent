@@ -3,6 +3,8 @@ import { webApi } from "@slack/bolt";
 import { logger } from "../utils/logger";
 import { recordAiUsage } from "../../ai-usage";
 import { getSlackChannel } from "../config/slack-channels";
+import { caseReport } from "./cases.service";
+import { attentionLines, caseLines, type CaseReport } from "./daily-report.rules";
 import {
   countActionsByType,
   countEscalationsAwaitingReply,
@@ -231,7 +233,7 @@ async function writeNarrative(date: string) {
 
 const label = (key: string) => key.replace(/_/g, " ");
 
-function formatSlackReport(metrics: DailyMetrics, narrative: string | null) {
+function formatSlackReport(metrics: DailyMetrics, narrative: string | null, cases: CaseReport | null = null) {
   const { conversations, severity, actions, slack } = metrics;
   const lines: string[] = [
     `*Madhavi daily report: ${metrics.date}*`,
@@ -252,6 +254,9 @@ function formatSlackReport(metrics: DailyMetrics, narrative: string | null) {
         : ""),
   ];
 
+  const tickets = caseLines(cases);
+  if (tickets.length > 0) lines.push("", ...tickets);
+
   if (metrics.topics.length > 0) {
     lines.push(
       "",
@@ -267,13 +272,8 @@ function formatSlackReport(metrics: DailyMetrics, narrative: string | null) {
   }
 
   if (severity.critical_and_high.length > 0) {
-    lines.push("", "*Needs attention*");
-    for (const run of severity.critical_and_high) {
-      lines.push(
-        `• [${run.severity}] ${run.caregiver_name ?? run.hp_unique_id ?? "unknown"}` +
-          ` (${label(run.topic ?? "unclassified")})${run.escalated ? " - escalated" : ""}: ${run.summary ?? ""}`,
-      );
-    }
+    const attention = attentionLines(severity.critical_and_high, cases);
+    if (attention.length > 0) lines.push("", "*Needs attention*", ...attention);
   }
 
   return lines.join("\n");
@@ -316,7 +316,7 @@ async function generateDailyReport(date: string, { notify = false } = {}) {
 
   if (notify) {
     try {
-      await postReportToSlack(date, formatSlackReport(metrics, narrative));
+      await postReportToSlack(date, formatSlackReport(metrics, narrative, await caseReport(date)));
     } catch (err) {
       logger.error("[dailyReport] Slack post failed", err);
     }

@@ -10,6 +10,22 @@ import {
   getThreadAgentKey,
   saveSlackThreadReply,
 } from "../services/lc-slack-conversation.service";
+import { finishDraft, slackAnswer } from "../services/cases.service";
+import { draftBlocks, isThreadAnswer, plainSlack } from "../services/cases.rules";
+
+/**
+ * An answer typed in the thread of a ticket: shown as the person would read it, with Send / Internal only.
+ * → false when the thread belongs to no ticket.
+ */
+async function offerTicketAnswer(client: webApi.WebClient, x: { channel: string; thread_ts: string; user?: string; text: string }): Promise<boolean> {
+  const text = plainSlack(x.text);
+  if (text.length < 2) return false;
+  const r = await slackAnswer({ channel: x.channel, ts: x.thread_ts, text, by: (await getUserName(client, x.user)) ?? "Slack" });
+  if (!r?.ticket_id) return false;
+  const message = r.draft ? draftBlocks(r.draft) : { text: r.problem ?? "This cannot be sent." };
+  await client.chat.postMessage({ channel: x.channel, thread_ts: x.thread_ts, ...message });
+  return true;
+}
 
 export type SlackReplyHandler = (args: {
   chat_id: string;
@@ -211,8 +227,13 @@ export async function startSlackBridge(onReply: SlackReplyHandler) {
         message_ts: ts,
       });
 
-      // Not a thread the agent opened, or a redelivered event
-      if (!saved || !saved.inserted) return;
+      // Not a thread the agent opened: the hand-off of a ticket? Its answer is offered with the buttons.
+      if (!saved) {
+        await offerTicketAnswer(client, { channel, thread_ts, user, text });
+        return;
+      }
+      // A redelivered event
+      if (!saved.inserted) return;
 
       const { conversation } = saved;
 
@@ -258,6 +279,42 @@ export async function startSlackBridge(onReply: SlackReplyHandler) {
       logger.error("[slack-bridge] failed to handle thread reply", err);
     }
   });
+
+  // An ordinary reply (no @mention) in the thread of a ticket. Needs the message.channels event and the
+  // channels:history permission; the buttons need Interactivity. Nothing is sent before somebody presses Send.
+  app.event("message", async ({ event, body, client, context }) => {
+    const e = event as any;
+    if (!isThreadAnswer(e, context.botUserId) || context.retryNum || isDuplicateEvent(body.event_id)) return;
+    if (getSlackAgentChannel(e.channel)) return;
+    try {
+      await offerTicketAnswer(client, { channel: e.channel, thread_ts: e.thread_ts, user: e.user, text: String(e.text) });
+    } catch (err) {
+      logger.error("[slack-bridge] failed to offer a ticket answer", err);
+    }
+  });
+
+  for (const [action, how] of [["case_send", "send"], ["case_internal", "internal"]] as const) {
+    app.action(action, async ({ ack, body, client }) => {
+      await ack();
+      const b = body as any;
+      const id = Number(b.actions?.[0]?.value);
+      const channel = b.channel?.id;
+      const ts = b.message?.ts;
+      if (!id || !channel || !ts) return;
+      try {
+        const by = (await getUserName(client, b.user?.id)) ?? "Slack";
+        const line = await finishDraft(id, how, by);
+        // The buttons go away; the text that was shown stays.
+        const shown = (b.message.blocks ?? []).filter((x: any) => x.type !== "actions");
+        await client.chat.update({
+          channel, ts, text: line,
+          blocks: [...shown, { type: "context", elements: [{ type: "mrkdwn", text: `${line} (${by})` }] }],
+        });
+      } catch (err) {
+        logger.error(`[slack-bridge] ${action} failed`, err);
+      }
+    });
+  }
 
   await app.start();
   logger.log("[slack-bridge] listening for app mentions in Slack threads");

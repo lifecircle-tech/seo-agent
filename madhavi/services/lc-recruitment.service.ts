@@ -1,4 +1,5 @@
 import { logger } from "../utils/logger";
+import { reportJobCancelled } from "./cases.service";
 import {
   ACTIVE_STATUSES,
   findCandidatesByLeadId,
@@ -174,12 +175,17 @@ async function syncRecruitmentWithBookings() {
             })),
           );
           await setLeadStatus(conn, Number(lead.id), placed ? "filled" : "closed", close_reason);
-          return gone.length;
+          return gone.map((c) => ({ hp_unique_id: Number(c.hp_unique_id), status: c.status }));
         });
         if (n == null) continue;
         closed++;
-        released += n;
-        logger.log(`[recruitment] booking ${lead.booking_id}: ${close_reason}; ${n} released`);
+        released += n.length;
+        // The job is gone: those who answered her offer are told (hp-backend writes and sends it, once).
+        // Nobody who never replied, and not when others simply got the job.
+        if (release_reason === "booking_closed") {
+          await reportJobCancelled(Number(lead.booking_id), n.filter((c) => c.status !== "no_response").map((c) => c.hp_unique_id));
+        }
+        logger.log(`[recruitment] booking ${lead.booking_id}: ${close_reason}; ${n.length} released`);
       } else if (lead.status === "closed" && recruiting) {
         const done = await withTransaction(async (conn) => {
           const locked = await lockLeadById(conn, Number(lead.id));

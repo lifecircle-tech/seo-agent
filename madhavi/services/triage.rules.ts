@@ -35,6 +35,7 @@ export const TRIAGE_TOPICS = [
   "extend_booking",
   "rate_caregiver",
   "raise_request",
+  "refund_status",
   // caregiver routine
   "salary_payment",
   "payment_breakup",
@@ -44,6 +45,11 @@ export const TRIAGE_TOPICS = [
   "documents_info",
   "training_status",
   "profile_status",
+  "my_attendance",
+  "reward_status",
+  "bank_account",
+  "tds_status",
+  "increment_review",
   // rest
   "app_support",
   "other",
@@ -88,6 +94,7 @@ const CLIENT_TOPICS: ReadonlySet<TriageTopic> = new Set([
   "extend_booking",
   "rate_caregiver",
   "raise_request",
+  "refund_status",
 ]);
 
 /** Topics that need a known caregiver. */
@@ -100,6 +107,11 @@ export const CAREGIVER_TOPICS: ReadonlySet<TriageTopic> = new Set([
   "documents_info",
   "training_status",
   "profile_status",
+  "my_attendance",
+  "reward_status",
+  "bank_account",
+  "tds_status",
+  "increment_review",
 ]);
 
 /**
@@ -113,6 +125,15 @@ export function lookupAudience(topic: string, senderType: SenderType): "caregive
   if (CAREGIVER_TOPICS.has(topic as TriageTopic)) return "caregiver";
   if (CAREGIVER_TOO.has(topic as TriageTopic) && senderType === "caregiver") return "caregiver";
   return "client";
+}
+
+/**
+ * What the answer is written from. Plain records when that is all there is; with a team notice, or when a person
+ * will also look at it, an object that says so (ANSWER_SYSTEM explains both keys).
+ */
+export function answerFacts(records: unknown, notice: string | null, needsPerson: string | null): unknown {
+  if (!notice && !needsPerson) return records;
+  return { records, ...(notice ? { team_notice: notice } : {}), ...(needsPerson ? { our_team_will_also_look: true } : {}) };
 }
 
 export const MIN_AUTO_CONFIDENCE = 0.7;
@@ -244,6 +265,8 @@ export interface Classification {
   handoff_reply?: string;
   /** What the person clearly asks us to DO about the service: decides the support ticket type. */
   service_request?: ServiceRequest;
+  /** What a caregiver's advance or leave request says, so the ticket carries it. null = not said. */
+  details?: { amount: number | null; from_date: string | null; to_date: string | null };
 }
 
 export const SERVICE_REQUESTS = ["cancel", "hold", "replacement", "none"] as const;
@@ -612,6 +635,59 @@ export function ticketSlackLine(t: {
     ? `*Ticket:* #${r.id} (${r.type_name}${on}) is already open, no new ticket`
     : `*Ticket:* #${r.id} raised (${r.type_name}${on}), sent to the CM app`;
   return r.note ? `${line}\n_${r.note}_` : line;
+}
+
+// ─── 4b2. a caregiver's ticket, and the date everyone is told (plan Part D) ─────
+
+/** What hp-backend's ticket for a chat looks like (app/cg-cases). due_at is ISO with +05:30. */
+export interface CaseTicket { ticket_id: number; type_name: string; owner_queue: string | null; owner_name?: string | null; due_at: string | null }
+
+/**
+ * A caregiver's hand-off becomes a ticket on 1:1 chats; hp-backend decides which matters need one. Not when the
+ * caregiver agent answers the same message (quiet): it raises its own.
+ */
+export function shouldOpenCaregiverTicket(x: {
+  channel: TriageChannel; senderType: SenderType; hpUniqueId: number | null; decision: RouteDecision; quiet: boolean;
+}): boolean {
+  return (x.channel === "wa_business" || x.channel === "app_chat") && x.senderType === "caregiver" && !!x.hpUniqueId
+    && x.decision.route === "HUMAN" && !x.decision.silent && (!x.quiet || x.decision.urgent);
+}
+
+const OWNER_WORDS: Record<string, Record<string, string>> = {
+  accounts: { en: "Our Accounts team", hi: "हमारी अकाउंट्स टीम", hinglish: "Hamari Accounts team", te: "మా అకౌంట్స్ టీమ్" },
+  cm: { en: "Your Care Manager", hi: "आपके केयर मैनेजर", hinglish: "Aapke Care Manager", te: "మీ కేర్ మేనేజర్" },
+  team: { en: "Our team", hi: "हमारी टीम", hinglish: "Hamari team", te: "మా బృందం" },
+};
+const DUE_WORDS: Record<string, (who: string, day: string) => string> = {
+  en: (who, day) => `${who} will reply by ${day}.`,
+  hi: (who, day) => `${who} ${day} तक जवाब देंगे।`,
+  hinglish: (who, day) => `${who} ${day} tak jawab denge.`,
+  te: (who, day) => `${who} ${day} లోపు సమాధానం ఇస్తారు.`,
+};
+
+/**
+ * "Our Accounts team will reply by Fri 2 Jan." Never for an emergency (its own words promise more), and nothing
+ * without a real due date. Other languages get the English line.
+ */
+export function dueLine(language: string | undefined, t: CaseTicket | null, urgent = false): string | null {
+  const due = t?.due_at ? new Date(t.due_at) : null;
+  if (!t || urgent || !due || Number.isNaN(due.getTime())) return null;
+  const lang = DUE_WORDS[String(language || "en")] ? String(language || "en") : "en";
+  const day = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", weekday: lang === "en" ? "short" : undefined, day: "numeric", month: "short" })
+    .format(due).replace(",", "");
+  const who = OWNER_WORDS[t.owner_queue === "accounts" || t.owner_queue === "cm" ? t.owner_queue : "team"][lang];
+  return DUE_WORDS[lang](who, day);
+}
+
+/** The hand-off's Slack line about a caregiver's ticket. */
+export function caseSlackLine(t: { result?: { ticket?: CaseTicket; existing?: boolean; skipped?: string } | null; dryRun?: boolean; switchedOff?: boolean }): string | null {
+  if (t.dryRun) return "*Ticket:* would raise one if this needs work (dry run)";
+  if (t.switchedOff) return null;
+  if (!t.result) return "*Ticket:* could not be raised (hp-backend not reachable): please raise it by hand";
+  if (!t.result.ticket) return null;
+  const c = t.result.ticket;
+  const due = dueLine("en", c);
+  return `*Ticket:* #${c.ticket_id} (${c.type_name}) ${t.result.existing ? "was already open, this chat is added to it" : "raised"}${due ? `. ${due}` : ""}`;
 }
 
 // ─── 4c. what Madhavi can do, for the apps' chat chips (user decision 2026-12-16) ─────
