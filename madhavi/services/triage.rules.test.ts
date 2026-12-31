@@ -196,10 +196,29 @@ test("ack text by language and hours", () => {
   assert.match(ackText("Hinglish", utc("2026-12-10T05:00:00")), /dhanyavaad/);
   assert.match(ackText("ta", utc("2026-12-10T05:00:00")), /Thanks/);
   // urgent: acknowledge + escalate, same text day or night, no emergency-number advice
-  const urgent = ackText("en", utc("2026-12-10T17:00:00"), true);
+  const urgent = ackText("en", utc("2026-12-10T17:00:00"), true, true);
   assert.match(urgent, /Care Manager/);
   assert.doesNotMatch(urgent, /108|medical|after 9/);
-  for (const l of ["en", "hi", "hinglish", "te"]) assert.doesNotMatch(ackText(l, utc("2026-12-10T05:00:00"), true), /108/);
+  for (const l of ["en", "hi", "hinglish", "te"]) {
+    assert.doesNotMatch(ackText(l, utc("2026-12-10T05:00:00"), true, true), /108/);
+    assert.doesNotMatch(ackText(l, utc("2026-12-10T05:00:00"), true, false), /108/);
+  }
+});
+
+test("urgent ack promises the Care Manager only when the DM really went", () => {
+  const night = utc("2026-12-10T17:00:00");
+  // DM sent → "informed your Care Manager"
+  assert.match(ackText("en", night, true, true), /informed your Care Manager/);
+  // not sent (no CM, no Slack account, failure, dry run) or the caller did not say → "our care team"
+  for (const reached of [false, undefined]) {
+    const t = ackText("en", night, true, reached);
+    assert.match(t, /alerted our care team right away/);
+    assert.doesNotMatch(t, /Care Manager/);
+  }
+  for (const l of ["hi", "hinglish", "te"]) {
+    assert.notEqual(ackText(l, night, true, true), ackText(l, night, true, false));
+    assert.doesNotMatch(ackText(l, night, true, false), /केयर मैनेजर|Care Manager|కేర్ మేనేజర్/);
+  }
 });
 
 test("SLA starts at next office opening", () => {

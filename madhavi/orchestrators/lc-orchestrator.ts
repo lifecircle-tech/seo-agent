@@ -48,6 +48,8 @@ import { isPhoneOptedOut } from "../services/lc-opt-out.service";
 import { getRecruitmentPromptContext } from "../services/lc-recruitment.service";
 import { decideThreadPost } from "../services/lc-recruitment.rules";
 import { getSlackConversationById } from "../models/lc-slack-conversation.model";
+import { logPlanCheckSpend } from "../services/plan-check.service";
+import { logCoachSpend } from "../services/coach.service";
 
 const client = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -161,6 +163,21 @@ const SCHEDULED_TASK_PROMPT: Partial<Record<AgentRunTrigger, string>> = {
   - A care team update, date or resolution not shared yet: share it with 'send_whatsapp_message', attributed to the team, following your escalation rules. When it is resolved, ask them to confirm, and post RESOLVED in the thread.
   - A message from the person that you have not answered: answer it, and post CLOSED or REOPENED in the thread when it applies.
   - Nothing new since your last message to the person: send NO WhatsApp message and post NOTHING in Slack. Never send a "still pending" nudge. End with one line saying why nothing was sent.`,
+  care_plan_check: `SCHEDULED CARE PLAN CHECK:
+  This run was started by the care plan check scheduler, not by a new message. Call 'get_plan_check' with this caregiver's cg_id first.
+  - Status 'queued': greet them by first name and ask ONLY the FIRST question, in the language of the conversation (else the first of their languages). Say it takes two minutes and helps you support them. Then call 'mark_plan_check_sent' with the check_id and chat_id.
+  - If they have not messaged in the last 24 hours, follow WHATSAPP 24-HOUR WINDOW above: send a check-in template first; ask the question when they reply. Call 'mark_plan_check_sent' only after a message was really sent.
+  - No open check: send nothing.`,
+  care_plan_check_reminder: `SCHEDULED CARE PLAN CHECK REMINDER:
+  This run was started because a care plan question sent a day ago has no answer. Call 'get_plan_check' first.
+  - Send ONE short, friendly reminder that repeats the question you are waiting on (follow WHATSAPP 24-HOUR WINDOW above if needed), then call 'mark_plan_check_sent' with reminder=true.
+  - Never send a second reminder. No open check: send nothing.`,
+  caregiver_coach: `SCHEDULED COACH SESSION:
+  This run was started by the AI coach scheduler, not by a new message. Call 'get_coach_session' with this caregiver's cg_id first.
+  - Status 'queued', kind 'checkin': greet them by first name and send ONE short settle-in question (how the first days are going, food, a place to rest, being treated with respect), in the language of the conversation (else the first of their languages). Then call 'mark_coach_sent' with the session_id and chat_id.
+  - Status 'queued', kind 'lesson': greet them, say in one line that you have a two-minute tip about caring for the patient (the topic), then send the lesson points in short simple messages, and ask the FIRST quiz question with its options numbered. Then call 'mark_coach_sent'.
+  - If they have not messaged in the last 24 hours, follow WHATSAPP 24-HOUR WINDOW above: send a check-in template first; start the session when they reply. Call 'mark_coach_sent' only after a message was really sent.
+  - No session: send nothing.`,
   scheduled_outreach: `SCHEDULED FIRST OUTREACH:
   This run was started by the outreach scheduler, not by a new message. This caregiver has an active booking and you have never talked with them, so the empty conversation history is expected. Your job in this run is to START the conversation.
   - Send one short, warm first message: introduce yourself as Madhavi from Life Circle, their caregiving support, and ask how they are and how work is going. Use their first name.
@@ -172,7 +189,10 @@ const SCHEDULED_TASK_PROMPT: Partial<Record<AgentRunTrigger, string>> = {
 
 export async function connectMcp() {
   const serverUrl = new URL(mcp_url);
-  const transport = new StreamableHTTPClientTransport(serverUrl);
+  // /mcp requires INTERNAL_API_TOKEN (x-internal-token): its tools read patient and payment data.
+  const transport = new StreamableHTTPClientTransport(serverUrl, {
+    requestInit: { headers: { "x-internal-token": process.env.INTERNAL_API_TOKEN ?? "" } },
+  });
 
   const mcpClient = new Client(
     { name: "mcp-server-template", version: "0.1.0" },
@@ -406,6 +426,10 @@ async function runLoop({
         messages,
       });
       void recordAiUsage({ feature: "madhavi", action: `madhavi.agent_${agentKey}`.slice(0, 64), response, startedAt, refType: run_id ? "agent_run" : null, refId: run_id });
+      // Care plan check runs count against the one AI review budget in hp-backend (pcp_llm_call, purpose outreach).
+      if (agentKey === "care_plan_check") void logPlanCheckSpend(response, startedAt).catch(() => undefined);
+      // AI coach runs: the coach lane of the same budget (pcp_llm_call, purpose coach).
+      if (agentKey === "caregiver_coach") void logCoachSpend(response, startedAt).catch(() => undefined);
       request_completed_at = new Date().toISOString();
 
       messages.push({ role: "assistant", content: response.content });

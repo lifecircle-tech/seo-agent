@@ -14,7 +14,7 @@ export interface Approval extends RowDataPacket {
   reason: string | null; // TEXT | NULL
   update_page: boolean; // TINYINT(1) DEFAULT 0
   preview_url: string | null; // VARCHAR(512) | NULL
-  status: "pending" | "approved" | "rejected" | "deferred"; // VARCHAR(16)
+  status: "pending" | "approved" | "rejected" | "deferred" | "publishing" | "publish_failed"; // VARCHAR(16)
   created_at: Date; // DATETIME(3)
   actioned_at: Date | null; // DATETIME(3) | NULL
   actioned_by: string | null; // VARCHAR(64) | NULL
@@ -34,7 +34,7 @@ export interface ApprovalJSON {
   reason: string | null;
   update_page: boolean;
   preview_url: string | null;
-  status: "pending" | "approved" | "rejected" | "deferred";
+  status: "pending" | "approved" | "rejected" | "deferred" | "publishing" | "publish_failed";
   created_at: string;
   actioned_at: string | null;
   actioned_by: string | null;

@@ -137,4 +137,5 @@ export {
   findCMChatForWhatsappMessage,
   migrateCMChatsToWhatsapp,
   getCMChatHistory,
+  toWaChatId,
 };

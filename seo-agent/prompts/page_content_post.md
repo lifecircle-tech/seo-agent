@@ -36,11 +36,23 @@ You are an SEO content strategist.
   - maximum content should be 2000 words
   - relate the content with the title and description
 
+  BRAND FACTS (the only facts about the brand you may state):
+  {{brand_facts}}
+
+  INSIGHT PACK (anonymised numbers from our own work; use only as given, never as medical advice):
+  {{insight_pack}}
+
+  PAST RESULTS (leads our earlier changes on this page and its keyword group brought; repeat what worked):
+  {{past_results}}
+
   Do not fabricate statistics, studies, or metrics not present in the data above.
+  State facts about the brand (prices, years, counts, cities, services) only from BRAND FACTS.
+  Never add testimonials, quotes, reviews, ratings or prices that are not in BRAND FACTS.
+  No medicine doses, diagnoses, cure claims or guaranteed recovery. Caregivers are paid for work done; never say "salary".
   If page is city specific, omit the PAA questions that contains different city
 
   Return Only a JSON object with keys:
   - content: Markdown format, preserving the structure and any important details
   - reason: simple and brief about what changed and the expected SEO impact
-  - source: list source about any information added from outside like testimonial, pricing
-  
+  - source: list where each fact about the brand came from ("BRAND FACTS" or "PAGE DETAILS" only)
+  

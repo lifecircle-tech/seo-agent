@@ -14,9 +14,12 @@ import {
   approveApproval,
   rejectApproval,
   deferApproval,
+  retryApproval,
 } from "../controllers/approvals.controller.js";
 import { AuthRequest, requireAuth } from "../../middleware/auth.middleware.js";
+import { requireForm, SEO_APPROVE } from "../../middleware/seo-access.js";
 import { logger } from "../utils/logger.js";
+import { ApprovalBlockedError } from "../gbp/gbp.publish.js";
 
 interface CreateApprovalBody {
   site_id?: number;
@@ -120,6 +123,7 @@ export function approvalsRouter(io: SocketIOServer): Router {
   router.post(
     "/:id/approve",
     requireAuth,
+    requireForm(SEO_APPROVE),
     async (req: Request, res: Response) => {
       const { content } = req.body as { content?: Record<string, unknown> };
       const { userId } = (req as AuthRequest).user!;
@@ -136,6 +140,10 @@ export function approvalsRouter(io: SocketIOServer): Router {
         io.emit("approval:updated", approval);
         res.json({ success: true, ...approval });
       } catch (err) {
+        if (err instanceof ApprovalBlockedError) {
+          res.status(err.status).json({ success: false, error: err.message });
+          return;
+        }
         logger.error("[approvals] approve error:", err);
         res.status(500).json({ success: false, error: "Database error" });
       }
@@ -146,6 +154,7 @@ export function approvalsRouter(io: SocketIOServer): Router {
   router.post(
     "/:id/reject",
     requireAuth,
+    requireForm(SEO_APPROVE),
     async (req: Request, res: Response) => {
       const { reason, remark } = req.body as { reason?: string, remark?: string };
       const { userId } = (req as AuthRequest).user!;
@@ -179,6 +188,7 @@ export function approvalsRouter(io: SocketIOServer): Router {
   router.post(
     "/:id/defer",
     requireAuth,
+    requireForm(SEO_APPROVE),
     async (req: Request, res: Response) => {
       try {
         const { userId } = (req as AuthRequest).user!;
@@ -194,6 +204,32 @@ export function approvalsRouter(io: SocketIOServer): Router {
         res.json({ success: true, ...approval });
       } catch (err) {
         logger.error("[approvals] defer error:", err);
+        res.status(500).json({ success: false, error: "Database error" });
+      }
+    },
+  );
+
+  // POST /approvals/:id/retry — publish a 'publish_failed' item again (step 0)
+  router.post(
+    "/:id/retry",
+    requireAuth,
+    requireForm(SEO_APPROVE),
+    async (req: Request, res: Response) => {
+      try {
+        const { userId } = (req as AuthRequest).user!;
+        const approval = await retryApproval(req.params.id, String(userId));
+        if (!approval) {
+          res.status(404).json({ success: false, error: "Approval not found" });
+          return;
+        }
+        io.emit("approval:updated", approval);
+        res.json({ success: true, ...approval });
+      } catch (err) {
+        if (err instanceof ApprovalBlockedError) {
+          res.status(err.status).json({ success: false, error: err.message });
+          return;
+        }
+        logger.error("[approvals] retry error:", err);
         res.status(500).json({ success: false, error: "Database error" });
       }
     },

@@ -1,10 +1,11 @@
 /**
  * Guards that stop the agent repeating work that doesn't move rankings.
  *
- * - Meta rewrite cooldown: no new title/description rewrite for a URL that has a
- *   pending rewrite, was rewritten in the last COOLDOWN_DAYS, or whose last rewrite
- *   measurably improved clicks. Data showed single pages rewritten up to 21 times
- *   in 3 months, which never lets Google settle.
+ * - URL cooldown (L6-5, 29-Dec-2026): one 60-day cooldown per URL across meta rewrite,
+ *   content refresh, canonical and merge. A URL with any of these waiting, or live in the
+ *   last 60 days, gets no other change; a meta rewrite that measurably improved clicks is
+ *   also kept for 180 days. Data showed single pages rewritten up to 21 times in 3 months,
+ *   which never lets Google settle.
  * - Cannibalisation: before creating a NEW page for a keyword, check whether an
  *   existing page already ranks for it; and find keywords where several of our
  *   pages compete, so they can be merged instead of multiplied.
@@ -12,8 +13,10 @@
 
 import { RowDataPacket } from "mysql2/promise";
 import { pool } from "../../db.js";
+import { getUrlChangeBlocks } from "../lead-gap/lead-gap.model.js";
+import { COOLDOWN_DAYS } from "../lead-gap/lead-gap.rules.js";
 
-export const META_REWRITE_COOLDOWN_DAYS = 90;
+export const META_REWRITE_COOLDOWN_DAYS = COOLDOWN_DAYS;
 /** Keep a title that worked: don't rewrite within this many days of a measured improvement. */
 export const KEEP_IMPROVED_DAYS = 180;
 
@@ -23,7 +26,10 @@ export function normalizeUrl(url: string | null | undefined): string {
 
 // ── Meta rewrite cooldown ─────────────────────────────────────────────
 
-/** URL (normalised) → human-readable reason it must not be rewritten now. */
+/**
+ * URL (normalised) → human-readable reason it must not get another change now (meta rewrite,
+ * refresh, canonical or merge). Name kept for the existing callers.
+ */
 export async function getMetaRewriteBlocks(siteId: number): Promise<Map<string, string>> {
   const blocks = new Map<string, string>();
 
@@ -65,6 +71,11 @@ export async function getMetaRewriteBlocks(siteId: number): Promise<Map<string, 
     }
   } catch {
     // change_impact table not created yet (migration 002 not run) — cooldown still applies
+  }
+
+  // Every other change type: refreshes, canonicals, merges (one cooldown per URL)
+  for (const [key, reason] of await getUrlChangeBlocks(siteId)) {
+    if (!blocks.has(key)) blocks.set(key, reason);
   }
 
   return blocks;

@@ -1,3 +1,4 @@
+import { jobSites } from "../services/job-sites.js";
 import * as dotenv from "dotenv";
 import { logger } from "../utils/logger.js";
 
@@ -188,7 +189,7 @@ export async function weeklySitemapAdsTasks() {
   );
 
   // Run pipeline for each configured site
-  for (const site of sitesConfig.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of sitesConfig.filter((s) => jobSites().includes(s.site_id))) {
     await runWeeklySitemapAdsTasks(site.site_id);
   }
 }

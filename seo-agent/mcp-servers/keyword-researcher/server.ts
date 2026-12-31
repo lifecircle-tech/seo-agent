@@ -1,3 +1,4 @@
+import { bestPagePerQuery, gscOnlyQueries } from "./gsc-merge.js";
 import { getDomain } from "../../../libs/functions.js";
 import {
   getKeywordsSuggestionForDomain,
@@ -104,20 +105,15 @@ export async function discoverSiteKeywords(siteUrl: string, cities: any[]) {
     },
   });
 
-  const rankingMap = new Map<string, any>();
-  (gscResponse.data.rows ?? []).forEach((row) => {
-    if (row.keys?.[0])
-      rankingMap.set(row.keys[0].toLowerCase(), {
-        page: row?.keys?.[1],
-        position: row.position ?? 100,
-        clicks: row.clicks ?? 0,
-        impressions: row.impressions ?? 0,
-        ctr: row.ctr ?? 0,
-      });
-  });
+  // Step 3 (F4): one entry per query with its best page (most clicks), not the last row seen.
+  const rankingMap = bestPagePerQuery(gscResponse.data.rows ?? []);
+
+  // Step 3 (F5): real Search Console queries Planner did not suggest are kept too.
+  const known = new Set(discovered.map((d: any) => String(d.keyword).toLowerCase()));
+  const withGsc = [...discovered, ...gscOnlyQueries(rankingMap, known)];
 
   // 3. Merge data
-  const opportunities: KeywordOpportunity[] = discovered.map((opp) => {
+  const opportunities: KeywordOpportunity[] = withGsc.map((opp: any) => {
     const rank_keyword = rankingMap.get(opp.keyword.toLowerCase());
     return {
       ...opp,
@@ -239,6 +235,9 @@ export function getKeywordClusters(
  *   log10(impr+1)×1.5  we already show for it → Google sees us as relevant
  *   city match × 2     keyword names a city we serve (the business's core searches)
  *   ease × 1           (100 − difficulty) / 100
+ *
+ * Then × the city's lead-gap weight when `weightOf` is given (L6 R15, decision 29-Dec-2026):
+ * gap ÷ target over the last 28 days, floor 0.2; a keyword with no city × 0.5.
  */
 export function keywordPositionFit(position: number | null | undefined): number {
   if (position == null || position <= 0) return 0.15; // not ranking
@@ -251,6 +250,7 @@ export function keywordPositionFit(position: number | null | undefined): number 
 export function prioritiseKeywords(
   keywords: KeywordOpportunity[],
   cityNames: string[] = [],
+  weightOf?: (keyword: string) => number,
 ) {
   logger.info(`[keyword-researcher] Sorting Keywords by Opportunity...`);
   const cities = cityNames.map((c) => c.toLowerCase().trim()).filter(Boolean);
@@ -259,16 +259,23 @@ export function prioritiseKeywords(
     .map((k) => {
       const kw = (k.keyword ?? "").toLowerCase();
       const cityMatch = cities.some((c) => kw.includes(c)) ? 1 : 0;
-      const ease = Math.max(0, Math.min(100, 100 - (Number(k.difficulty) || 0))) / 100;
+      // Unknown difficulty (Search Console-only query, step 3) counts as middling, not as easiest.
+      const ease = k.difficulty === null || k.difficulty === undefined ? 0.5 : Math.max(0, Math.min(100, 100 - (Number(k.difficulty) || 0))) / 100;
 
-      const score =
+      const base =
         keywordPositionFit(k.current_position) * 4 +
         Math.log10((Number(k.volume) || 0) + 1) +
         Math.log10((Number(k.impressions) || 0) + 1) * 1.5 +
         cityMatch * 2 +
         ease;
+      const weight = weightOf ? weightOf(k.keyword ?? "") : 1;
+      const score = base * weight;
 
-      return { ...k, opportunity_score: parseFloat(score.toFixed(3)) };
+      return {
+        ...k,
+        opportunity_score: parseFloat(score.toFixed(3)),
+        ...(weightOf ? { lead_gap_weight: weight } : {}),
+      };
     })
     .sort((a, b) => (b.opportunity_score || 0) - (a.opportunity_score || 0));
 }

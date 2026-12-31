@@ -36,7 +36,20 @@ function formatLogLines(level: LogLevel, ...arg: any[]) {
   return lines;
 }
 
+/** Step 0b job runner: counts errors a running job logs (set once by seo-agent/jobs/runner.ts). */
+let errorHook: ((args: any[]) => void) | null = null;
+export function setErrorHook(fn: (args: any[]) => void) {
+  errorHook = fn;
+}
+
 function log(level: LogLevel, ...arg: any[]) {
+  if (level === "ERROR" && errorHook) {
+    try {
+      errorHook(arg);
+    } catch {
+      /* never let the hook break logging */
+    }
+  }
   console.log(`[${level}]`, ...arg);
   const lines = formatLogLines(level, ...arg);
   fs.appendFileSync(getLogFilePath(), lines);

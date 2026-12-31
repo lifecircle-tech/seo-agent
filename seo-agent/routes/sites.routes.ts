@@ -18,12 +18,72 @@ import {
   getCityPerformanceMetrics,
   getSitePerformanceMetrics,
 } from "../services/google.service.js";
+import { requireForm, SEO_ACCESS } from "../../middleware/seo-access.js";
+import { buildOverview } from "../services/site-overview.service.js";
+import { missingPagePlan, overviewRange } from "../services/overview-rules.js";
+import { randomUUID } from "node:crypto";
+import { createOpportunity } from "../controllers/opportunities.controller.js";
 
 const router = Router();
 
 function fmt(d: Date): string {
   return d.toISOString().split("T")[0];
 }
+
+// GET /sites/overview — step 10 (F12): every site in one call, numbers built on the server,
+// each part with its own ok / failed status. Must stay above the /:site_id routes.
+router.get("/overview", requireAuth, requireForm(SEO_ACCESS), async (req: Request, res: Response) => {
+  try {
+    const range = overviewRange(req.query as Record<string, string>);
+    const impactDays = Math.min(Math.max(Number(req.query.impact_days) || 180, 7), 730);
+    const weeks = Math.min(Math.max(Number(req.query.weeks) || 12, 1), 52);
+    res.json({ success: true, data: await buildOverview(range, { impactDays, weeks }) });
+  } catch (err) {
+    logger.error("[overview] combined error:", err);
+    res.status(500).json({ success: false, error: "Could not load the site list" });
+  }
+});
+
+// POST /sites/:site_id/page-plan  { city, service } — step 10: "Plan page" for a missing
+// service × city. Creates one new_content opportunity (once per URL while it is still open).
+router.post("/:site_id/page-plan", requireAuth, requireForm(SEO_ACCESS), async (req: Request, res: Response) => {
+  const siteId = Number(req.params.site_id);
+  try {
+    const site = await getSiteBySiteID(siteId);
+    if (!site) return res.status(404).json({ success: false, error: "Unknown site" });
+    const plan = missingPagePlan(site.domain, req.body?.city, req.body?.service);
+    if (!plan) return res.status(400).json({ success: false, error: "City and service are required" });
+    const [open] = await pool.query<RowDataPacket[]>(
+      `SELECT id FROM opportunities
+       WHERE site_id = ? AND opportunity_type = 'new_content' AND status IN ('planned', 'generated')
+         AND JSON_UNQUOTE(JSON_EXTRACT(opportunity_details, '$.url')) = ? LIMIT 1`,
+      [siteId, plan.url],
+    );
+    if (open.length) return res.json({ success: true, data: { id: open[0].id, created: false } });
+    const id = randomUUID();
+    await createOpportunity({
+      id,
+      site_id: siteId,
+      opportunity_type: "new_content",
+      priority: "2",
+      topic: plan.topic,
+      description: `No page for ${plan.service} in ${plan.city} (missing-pages report).`,
+      reasoning: "Planned from the SEO dashboard (missing city page).",
+      opportunity_details: {
+        url: plan.url,
+        title: plan.topic,
+        type: "page",
+        target_keywords: [plan.keyword],
+        city: plan.city,
+        found_by: "missing_pages",
+      },
+    } as any);
+    res.status(201).json({ success: true, data: { id, created: true } });
+  } catch (err) {
+    logger.error("[page-plan] error:", err);
+    res.status(500).json({ success: false, error: "Could not plan the page" });
+  }
+});
 
 // GET /sites/:site_id/overview
 router.get("/:site_id/overview", requireAuth, async (req: Request, res: Response) => {
@@ -50,6 +110,7 @@ router.get("/:site_id/overview", requireAuth, async (req: Request, res: Response
   let avg_position: number | null = null;
   let traffic_sparkline: Array<{ date: string; clicks: number }> = [];
   let position_sparkline: Array<{ date: string; position: number }> = [];
+  let gsc_error: string | null = null;
 
   try {
     const siteUrl = site_url;
@@ -75,6 +136,7 @@ router.get("/:site_id/overview", requireAuth, async (req: Request, res: Response
     position_sparkline = overview.position_sparkline;
   } catch (err) {
     logger.error("[overview] GSC error:", err);
+    gsc_error = err instanceof Error ? err.message.slice(0, 200) : "Search Console request failed";
   }
 
   res.json({
@@ -85,6 +147,7 @@ router.get("/:site_id/overview", requireAuth, async (req: Request, res: Response
     open_alerts,
     traffic_sparkline,
     position_sparkline,
+    gsc_error,
     last_updated: new Date().toISOString(),
   });
 });
@@ -106,13 +169,19 @@ router.get("/:site_id/cities/overview", requireAuth, async (req: Request, res: R
     Math.ceil((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1,
   );
 
-  const site = await getSiteBySiteID(Number(site_id));
-  const cities = (await getCitiesBySiteId(Number(site_id))).map(
-    (city) => city.city,
-  );
+  let site: Awaited<ReturnType<typeof getSiteBySiteID>>;
+  let cities: string[];
+  try {
+    site = await getSiteBySiteID(Number(site_id));
+    cities = (await getCitiesBySiteId(Number(site_id))).map((city) => city.city);
+  } catch (err) {
+    logger.error("[cities overview] config error:", err);
+    return res.status(500).json({ success: false, error: "Could not load the city list" });
+  }
 
   const city_overview = await Promise.all(
     cities.map(async (city) => {
+      try {
       const {
         avg_position,
         avg_impressions,
@@ -136,7 +205,22 @@ router.get("/:site_id/cities/overview", requireAuth, async (req: Request, res: R
         avg_impressions,
         traffic_sparkline,
         position_sparkline,
+        error: null as string | null,
       };
+      } catch (err) {
+        // F12: a failed city says so instead of showing as "no data"
+        logger.error(`[cities overview] GSC error for ${city}:`, err);
+        return {
+          site_id: site?.site_id,
+          site_name: site?.brand_name,
+          city,
+          avg_position: null,
+          avg_impressions: null,
+          traffic_sparkline: [],
+          position_sparkline: [],
+          error: err instanceof Error ? err.message.slice(0, 200) : "Search Console request failed",
+        };
+      }
     }),
   );
 

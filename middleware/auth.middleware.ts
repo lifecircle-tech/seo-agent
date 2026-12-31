@@ -4,7 +4,8 @@ import jwt from "jsonwebtoken";
 import { timingSafeEqual } from "node:crypto";
 
 export interface AuthRequest extends Request {
-  user?: { userId: number; companyId: number };
+  /** type: the web token type (ADMIN / EMPLOYEE / LIFE_EMPLOYEE …), used by the SEO approve check */
+  user?: { userId: number; companyId: number; type?: string };
   /** true when the caller authenticated with INTERNAL_API_TOKEN (server-to-server) */
   internal?: boolean;
 }
@@ -22,7 +23,7 @@ if (!JWT_SECRET) {
  */
 const INTERNAL_TOKEN_HEADER = "x-internal-token";
 
-function isValidInternalToken(value: string | string[] | undefined): boolean {
+export function isValidInternalToken(value: string | string[] | undefined): boolean {
   const expected = process.env.INTERNAL_API_TOKEN;
   if (!expected || typeof value !== "string") return false;
   const a = Buffer.from(value);
@@ -59,8 +60,9 @@ export function requireAuth(
     const payload = jwt.verify(token, JWT_SECRET as string) as {
       user_id: number;
       company_id: number;
+      type?: string;
     };
-    req.user = { userId: payload.user_id, companyId: payload.company_id };
+    req.user = { userId: payload.user_id, companyId: payload.company_id, type: payload.type };
     next();
   } catch (err) {
     const isExpired = err instanceof jwt.TokenExpiredError;
@@ -71,5 +73,45 @@ export function requireAuth(
         ? "Session expired. Please log in again."
         : "Invalid token. Please log in.",
     });
+  }
+}
+
+/**
+ * Server-to-server only: the caller must send INTERNAL_API_TOKEN in the
+ * x-internal-token header. Fails closed — when INTERNAL_API_TOKEN is not set,
+ * every request is refused (isValidInternalToken returns false).
+ * Used for /mcp (patient, booking and payment tools) and /emit.
+ */
+export function requireInternalToken(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (isValidInternalToken(req.headers[INTERNAL_TOKEN_HEADER])) {
+    next();
+    return;
+  }
+  res.status(401).json({
+    success: false,
+    error: "A valid x-internal-token header is required",
+  });
+}
+
+/** Startup warning so a missing token is noticed (the routes above then refuse everything). */
+export function warnIfNoInternalToken(where: string): void {
+  if (!process.env.INTERNAL_API_TOKEN) {
+    console.warn(`[auth] INTERNAL_API_TOKEN is not set — ${where} will refuse every request`);
+  }
+}
+
+/** Verifies a web login token (socket handshakes). Null when missing, bad or expired. */
+export function verifyWebToken(token: string | null | undefined): { userId: number; companyId: number; type?: string } | null {
+  if (!token) return null;
+  try {
+    const p = jwt.verify(token, JWT_SECRET as string) as { user_id: number; company_id: number; type?: string };
+    if (!p?.user_id) return null;
+    return { userId: p.user_id, companyId: p.company_id, type: p.type };
+  } catch {
+    return null;
   }
 }

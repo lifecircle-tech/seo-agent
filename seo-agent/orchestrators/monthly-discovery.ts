@@ -1,3 +1,4 @@
+import { jobSites } from "../services/job-sites.js";
 import { randomUUID } from "node:crypto";
 import {
   Message,
@@ -42,7 +43,9 @@ import { isUrlRedirected, redirectingToURL } from "../../libs/functions.js";
 import { getPagePerformance } from "../services/google.service.js";
 import { getCompetitorBySiteId } from "../controllers/competitor.controller.js";
 import { getKeywordsGapForCompetitorDomain } from "../mcp-servers/competitor-intel/server.js";
-import { createApprovalQueue } from "../mcp-servers/cms-connector/server.js";
+import { queueCompetingPages } from "../lead-gap/lead-gap.service.js";
+import { leadGaps, openCities, syncTargetKeywords, tagKeywords } from "../lead-gap/lead-gap.model.js";
+import { cityWeight, tagCity } from "../lead-gap/lead-gap.rules.js";
 import { getStreamedAIResponse } from "../services/anthropic.service.js";
 
 // ── Types ─────────────────────────────────────────────────────────────
@@ -398,7 +401,7 @@ async function runMonthlyDiscovery() {
   // 2. Loop Sites
   // let site = detailed_sites.find((s) => s.site_id == 2) as any;
 
-  for (const site of detailed_sites.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of detailed_sites.filter((s) => jobSites().includes(s.site_id))) {
     logger.info(`[site] ${site.domain} (${site.brand_name})`);
     let siteKeywordsTotal = 0;
     let siteOpportunitiesTotal = 0;
@@ -483,11 +486,30 @@ async function runMonthlyDiscovery() {
 
         await updateNewUrlAndLinkKeywords(site, pagesMap);
 
+        // L6: config target keywords tracked like the rest; city / intent / intended page tags
+        try {
+          const synced = await syncTargetKeywords(site.site_id);
+          const tagged = await tagKeywords(site.site_id);
+          logger.info(
+            tagged < 0
+              ? "[lead-gap] keyword tags not installed (migration 006 not run)"
+              : `[lead-gap] target keywords added ${synced?.added ?? 0}, marked ${synced?.marked ?? 0}; ${tagged} keyword tag(s) updated`,
+          );
+        } catch (err) {
+          logger.error("[lead-gap] keyword tagging failed:", err);
+        }
+
+        // R15: each keyword's score × its city's lead-gap weight (red cities first)
+        const gaps = await leadGaps();
+        const open = (await openCities().catch(() => [])).map((c) => c.name);
+        const gapWeight = (keyword: string) => cityWeight(tagCity(keyword, open), gaps);
+
         // const clustered = getKeywordClusters(rawKeywords);
         // City + service searches first; national head terms we can't win drop down the list
         const prioritised = prioritiseKeywords(
           rawKeywords,
           site.cities.map((c) => c.city),
+          gapWeight,
         );
         const pagesDetails = await getPagesDetails(site, pagesMap);
 
@@ -571,27 +593,8 @@ async function runMonthlyDiscovery() {
           for (const opp of opportunities) {
             try {
               if (opp.opportunity_type === "consolidate_or_differentiate") {
-                await createApprovalQueue([
-                  {
-                    site_id: site.site_id,
-                    module: "cms-connector",
-                    type: "canonical",
-                    priority: opp.priority,
-                    title: opp.opportunity_details.title,
-                    original_content: {
-                      url: opp.opportunity_details.url,
-                      keywords: opp.opportunity_details.target_keywords,
-                      current_title: opp.opportunity_details.title,
-                    },
-                    suggested_content: {
-                      recommended_primary_url:
-                        opp.opportunity_details.recommended_primary_url,
-                      competing_urls: opp.opportunity_details.competing_urls,
-                    },
-                    reason: opp.reasoning,
-                    preview_url: opp.opportunity_details.url,
-                  },
-                ]);
+                // L6-4: no group canonical approvals; a competing-pages item with Merge / Differentiate / Set intended page
+                await queueCompetingPages(site.site_id, opp, "monthly_discovery");
               } else {
                 await createOpportunity({
                   id: randomUUID(),

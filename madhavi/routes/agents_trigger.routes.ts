@@ -2,6 +2,7 @@ import { Router } from "express";
 import { runRegistrationManager } from "../orchestrators/lc-orchestrator";
 import { logger } from "../utils/logger";
 import { config } from "../config/config";
+import { regAgentEnabled } from "../services/regAgent.service";
 
 const router = Router();
 
@@ -10,6 +11,12 @@ const router = Router();
 router.post("/registration", async (req, res) => {
   const body = req.body;
   logger.debug("[registration]", body);
+  // The AI registration agent replaces the old registration manager (plan D18): with it on, the old
+  // agent does not message caregivers on profile events.
+  if (regAgentEnabled()) {
+    res.status(200).json({ skipped: "reg_agent_enabled" });
+    return;
+  }
   const resp = await runRegistrationManager(body.hp_unique_id, body.trigger);
 
   res.status(200).json(resp);

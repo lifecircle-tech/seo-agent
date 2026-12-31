@@ -4,6 +4,9 @@ Analyze the WordPress page below along with its search performance and keyword
 performance data, then suggest an improved title tag and meta description to
 increase CTR and rankings.
 
+BRAND FACTS (the only facts about the brand you may state):
+{{brand_facts}}
+
 PAGE DETAILS:
 {{page_details}}
 
@@ -22,6 +25,9 @@ RULES:
 - Meta description 150-160 characters, include the primary keyword and a clear
   value proposition or CTA.
 - Do not fabricate metrics not present in the data above.
+- State facts about the brand (prices, years, counts, cities, services) only from BRAND FACTS.
+- Never add testimonials, quotes, reviews, ratings or prices that are not in BRAND FACTS.
+- No medicine doses, diagnoses, cure claims or guaranteed recovery. Caregivers are paid for work done; never say "salary".
 
 Return ONLY a JSON object with keys:
 - priority: 1-3 based on potential impact, 1 = high, 2 = medium, 3 = low

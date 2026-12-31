@@ -1,3 +1,4 @@
+import { assertBudget } from "../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   Message,
@@ -28,6 +29,7 @@ export async function getAIResponse(
     apiKey: process.env.ANTHROPIC_API_KEY,
   });
 
+  await assertBudget("claude");
   try {
     const startedAt = Date.now();
     const response = await client.messages.create(params);
@@ -50,6 +52,7 @@ export async function getStreamedAIResponse(
     apiKey: process.env.ANTHROPIC_API_KEY,
   });
 
+  await assertBudget("claude");
   try {
     const startedAt = Date.now();
     const response = await client.messages.stream(params).finalMessage();

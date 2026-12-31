@@ -1,3 +1,4 @@
+import { jobSites } from "../services/job-sites.js";
 import * as dotenv from "dotenv";
 import { randomUUID } from "node:crypto";
 import { logger } from "../utils/logger.js";
@@ -413,15 +414,16 @@ export async function dailyTechnicalAudit() {
   let sitesWithIssues = 0;
 
   // const site = sites[0];
-  for (const site of sites.filter((s) => [1, 2].includes(s.site_id))) {
+  for (const site of sites.filter((s) => jobSites().includes(s.site_id))) {
     try {
       const issues = [] as any;
       const requested = { success_count: 0 } as any;
       // 1. Checked updates for requested indexing
       const indexed = await checkIndexedPagesUpdate(site.site_id, site.domain);
 
-      // 2. Checking all issues
-      // const issues = await runDailyCheckForSite(site.site_id, site.domain);
+      // 2. Checking all issues (step 9c: back on — PageSpeed, Core Web Vitals incl. INP, crawl errors;
+      //    alerts are de-duplicated against open ones, so a known problem is not raised every day)
+      issues.push(...(await runDailyCheckForSite(site.site_id, site.domain)));
 
       // 3. Request for not indexed pages
       // const requested = await requestIndexingForNotIndexedPages(site.site_id);
@@ -435,8 +437,7 @@ export async function dailyTechnicalAudit() {
         logger.info(
           `[daily] site_id=${site.site_id} (${site.domain}) is HEALTHY — no Slack message sent`,
         );
-        return;
-        // continue;
+        continue; // was "return": skipped site 2 whenever site 1 was healthy (G10)
       }
 
       if (issues.length) sitesWithIssues++;

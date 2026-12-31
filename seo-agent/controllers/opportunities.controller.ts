@@ -1,6 +1,9 @@
 import { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { Opportunity, OpportunityJSON } from "../models/opportunities.model.js";
 import { lc_pool, pool } from "../../db.js";
+import { leadGaps, openCities } from "../lead-gap/lead-gap.model.js";
+import { cityWeight, opportunityRank, tagCity } from "../lead-gap/lead-gap.rules.js";
+import { learnRanker } from "../learn/learn.service.js";
 
 const PRIORITY: Record<number, string> = {
   1: "High",
@@ -375,6 +378,11 @@ export async function updateStatusToCompleted(
   return getOpportunityById(id);
 }
 
+/**
+ * The next planned opportunities to work on. Order (L6 R15, 29-Dec-2026): (4 − priority) × the
+ * city's lead-gap weight, so a red city's work comes first; then oldest first. The city comes from
+ * the opportunity's URL or target keywords. Without lead data every weight is 1 (old order).
+ */
 export async function getPlannedOpportunitiesByType(
   opportunity_type: string,
   site_id: number,
@@ -384,9 +392,33 @@ export async function getPlannedOpportunitiesByType(
     `SELECT * FROM opportunities
      WHERE opportunity_type = ? AND status = 'planned' AND site_id = ?
      ORDER BY priority ASC, created_at ASC
-     LIMIT ?`,
-    [opportunity_type, site_id, limit],
+     LIMIT 300`,
+    [opportunity_type, site_id],
   );
-  return rows.map(toJSON);
+  const list = rows.map(toJSON);
+  const rawPriority = rows.map((r) => Number(r.priority));
+  const gaps = await leadGaps();
+  // L8: parked keyword groups (two failed changes in a row) are skipped; change types that brought
+  // leads in the city rank higher (factor 0.75 – 1.25). Neutral when the 010 SQL hasn't run.
+  const ranker = await learnRanker(site_id);
+  const factors = await Promise.all(
+    list.map((o) => {
+      const d: any = o.opportunity_details ?? {};
+      return ranker.factor({ opportunity_type: o.opportunity_type, url: d.url, hints: [...(Array.isArray(d.target_keywords) ? d.target_keywords : []), o.topic] });
+    }),
+  );
+  if (!gaps) return list.filter((_o, i) => factors[i] > 0).slice(0, limit);
+  const open = (await openCities().catch(() => [])).map((c) => c.name);
+  const cityOf = (o: OpportunityJSON) => {
+    const d: any = o.opportunity_details ?? {};
+    const hints = [d.url, ...(Array.isArray(d.target_keywords) ? d.target_keywords : []), o.topic];
+    return hints.map((h) => tagCity(String(h ?? "").replace(/[/_-]+/g, " "), open)).find(Boolean) ?? null;
+  };
+  return list
+    .map((o, i) => ({ o, i, rank: opportunityRank(rawPriority[i], cityWeight(cityOf(o), gaps)) * factors[i] }))
+    .filter((x) => factors[x.i] > 0)
+    .sort((x, y) => y.rank - x.rank || x.i - y.i)
+    .slice(0, limit)
+    .map((x) => x.o);
 }
 

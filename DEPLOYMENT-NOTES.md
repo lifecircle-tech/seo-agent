@@ -142,3 +142,106 @@ national search volume.
 - **Code:** redeploy the previous build. The new tables, the `dismiss_reason` JSON key and the `consolidate_pages` opportunity type are all harmless to the old code.
 - **Data:** `change_impact` and `keyword_rank_history` are only written by this update. If needed, `DROP TABLE change_impact; DROP TABLE keyword_rank_history;` removes them completely.
 - **Partial rollback:** each ranking fix is self-contained. The cooldown is `getMetaRewriteBlocks`, the new-page guard is the block at the top of `processNewContentOpportunity`, merge suggestions are one line in the Monday 09:00 job in `server.ts`, and the priority formula is `prioritiseKeywords`.
+
+## Step 0: security lock-down (29-Dec-2026)
+
+What changed:
+- **SEO approve permission:** these actions now need the form `/digital-marketing/seo-approve`:
+  - Approve, Edit & approve, Retry, Reject and Defer on Approvals
+  - Mark published (created / updated) and Reject on Page Contents
+
+  ADMIN always passes. Checked read only against lifecirclefamily user access (PULSE_DATABASE_URL). If the check fails, access is refused.
+- **Safe approve:**
+  - The row is claimed first (`publishing`), so a double click publishes once.
+  - A failed WordPress write becomes `publish_failed` with the error. The Approvals page shows it above the queue with Retry publish.
+  - Deferred items can be approved later.
+  - Change tracking starts only when the write succeeds.
+- **Socket.io:** a connection needs a web login token (handshake `auth.token`, a Bearer header or the `token` cookie) and SEO dashboard access. The dashboard sends the token it already has.
+- **Login on the 2 open routes:** `POST /contents` and `GET /seo-agent/report/weekly` now need login.
+- `/mcp` and `/emit` were already locked in the Hotfix (INTERNAL_API_TOKEN).
+- **WP plugin 1.3.0** (`wp-plugin/claude-seo.php`):
+  - Adds the role "Claude SEO Agent" (`read` + `claude_seo_manage`).
+  - Bulk meta update writes only the Rank Math title and description. It never changes the post title or status.
+  - The agent role may use the core REST API with `context=edit` for GET requests only.
+  - Administrators are still accepted.
+
+Order to roll out:
+1. Run `lifecircle-hp-backend/db/20261229g-seo-approve-permission.sql` (MIGRATIONS #78). Give the form to the marketing executive's and head's roles. Until then only ADMIN can approve.
+2. Install plugin 1.3.0 on every site (upload over 1.2).
+3. On each site, create a WP user with role "Claude SEO Agent" and an application password. Put `user:app-password` in `CMS_API_KEY_SITE_<id>` and restart the agent. Check one meta approve and one page read.
+4. Remove the old administrator application password from the agent.
+5. Deploy the agent and the dashboard together. The new socket check refuses old dashboard builds (they sent an empty token), but live badges simply stop until the page is reloaded.
+
+## Step 0b: job runner and monthly caps (29-Dec-2026)
+
+What changed:
+- **Every scheduled job** now runs through `seo-agent/jobs/runner.ts` (20 jobs in `server.ts`; times unchanged, "IST" written as Asia/Kolkata):
+  - **One run at a time:** a MySQL `GET_LOCK` per job across every instance. If another instance holds it, the run is recorded as skipped ("running elsewhere"). `noOverlap` is on as well.
+  - **Run history:** a `seo_job_run` row per run. A run is ok, partial (it finished but logged errors), failed (it threw) or skipped.
+  - **Slack (SEO channel):** a failed run, or a run 60+ min late that never started (checked every 30 min), is posted once per job per day.
+  - **Monthly Discovery** now clears last month's "new" flags *before* discovery, instead of at the same time.
+- **Monthly caps** (IST month):
+  - Claude Rs 15,000 (`SEO_CAP_CLAUDE_INR`) and DataForSEO Rs 10,000 (`SEO_CAP_DFS_INR`), at `SEO_USD_INR` (86).
+  - At the cap, **every** SEO Claude or DataForSEO call refuses with "Monthly SEO budget reached", dashboard buttons included. Madhavi is not affected.
+  - Slack warns once at 80% and once at 100%. A job stopped by the cap is recorded as skipped, with no failure alert.
+  - Claude cost is counted from token usage at list prices (`jobs.rules.ts` price table), whether or not `AI_USAGE_LOG` is off. DataForSEO cost is the `cost` its answer reports.
+  - The trend-watch Rs 6,000 cap still applies on top, for trends, social and community.
+- **Jobs page** (Marketing → SEO → History & setup → Jobs), view only: next run, last run and result, failures in 7 days, run history, and this month's spend against both caps.
+- API: `GET /seo-agent/jobs/status` and `GET /seo-agent/jobs/runs`. Both need login and SEO dashboard access.
+
+Order to roll out:
+1. Run `migrations/011_job_runner.sql` on the `seo_agent` schema. Until then jobs run as before, but nothing is recorded and the caps do not stop anything (one log warning).
+2. Optional env: `SEO_CAP_CLAUDE_INR`, `SEO_CAP_DFS_INR`, `SEO_USD_INR`, and `SEO_ALERT_SLACK_CHANNEL` (default `SLACK_CHANNEL_ID`). `SLACK_BOT_TOKEN` must be set for the alerts.
+3. Deploy the agent and the dashboard. Check the Jobs page lists 20 jobs, with "Off: … is not on" against the flagged ones.
+
+Limits:
+- A missed run is caught only while the process is up. A restart that spans a scheduled time is not reported; pm2 restart alerts cover that case.
+- A job that catches every error itself and logs nothing shows as ok.
+
+## Steps 1, 2, 3, 9, 9c: fixes and clean-up (29-Dec-2026)
+
+- **Step 1, cost (F11):**
+  - **People Also Ask:** stored questions (`paa_questions`, last `PAA_REUSE_DAYS` = 90 days) are reused instead of a new DataForSEO call on every draft. Fresh answers are stored.
+  - **Internal links:** content prompts carry the 60 most relevant site URLs (`LINK_CANDIDATES`) as plain lines, not every page as JSON.
+  - The null-check bugs from F10 were already fixed in the code.
+  - Prompt caching was not added. Each prompt is different per page, so there is little to cache.
+- **Step 2, wiring (F1, F2):**
+  - hp-backend reads `SEO_AGENT_URL` (old `MALTI_BACKEND_URL` still works). The hard-coded server IP fallback is gone: if neither is set, the proxies answer 502.
+  - The unused `/approvals`, `/alerts`, `/contents`, `/api/config` and `/api/sites` mounts are removed.
+  - The dashboard's dev socket now uses the same origin (`/web/malti/socket.io`), not the raw server IP.
+  - Jobs work on `SEO_JOB_SITES` (default `1,2`, as before) instead of hard-coded site ids.
+  - The config screens no longer send a hidden site 1 filter.
+- **Step 3, keywords (F4, F5):**
+  - Monthly discovery keeps each Search Console query's best page (most clicks), with clicks and impressions summed over pages.
+  - Real Search Console queries that Planner did not suggest are kept: 10+ impressions, top 50.
+  - An unknown difficulty counts as middling.
+- **Step 9, schema (F9, G13):**
+  - On **Mark published**, the agent reads the live page and builds FAQPage JSON-LD from its question headings (2 or more needed).
+  - The schema is stored through plugin **1.4.0** (`POST /wp-json/claude-seo/v1/schema/<id>`), and the plugin prints it in `<head>` on that page or post.
+  - `push_schema_to_page` uses the same route (pages and posts, any site).
+- **Step 9c, technical audit (G10–G12, G14):**
+  - The daily check is back on (PageSpeed, Core Web Vitals now with an INP alert over 200 ms, crawl errors). Site 2 is no longer skipped when site 1 is healthy.
+  - Alerts matching an open alert (same site, module and title) are not inserted again.
+  - Google's Indexing API is used only for URLs matching `INDEXING_API_JOB_PATHS` (unset = none); normal pages rely on the sitemap.
+
+Roll-out:
+1. Install plugin 1.4.0 on every site (over 1.3). The schema route answers 404 on older plugins, and the agent then logs "plugin is older than 1.4".
+2. Set `SEO_AGENT_URL` in hp-backend `.env` (same value as `MALTI_BACKEND_URL`).
+3. Deploy agent, hp-backend and dashboard together.
+
+## Steps 10a and 10: testimonial consent and dashboard fixes (30-Dec-2026)
+
+- **Step 10a, testimonial consent (R9):**
+  - A media consent request can carry the person's quote and a "First name, City" attribution (hp-backend, Media consent screen).
+  - The consent page (server/) shows the quote with the rule: "You may show my comment on the Life Circle website and social pages with my first name and city only. I can withdraw this any time by telling my care manager." The stored agreed text includes the quote. Text version is now `v2-2026-12-30`.
+  - Poster studio, Testimonial template: a "Pick a consented quote" list fills quote and attribution. Submit is blocked unless the quote and attribution match an agreed, not-withdrawn consent. The ZIP download answers 409 if that consent was withdrawn after approval.
+  - Quotes are used only on posters (your choice). Insight packs stay aggregates only.
+  - Hindi and Telugu wording for the quote rule needs a native-speaker check.
+- **Step 10, dashboard (F12):**
+  - `GET /seo-agent/sites/overview` returns every site in one call: clicks total, average position, open alerts (one query), change markers (one query), impact summary and rank trend. Each part has its own ok / failed status, so a failure no longer looks like "no data".
+  - Site overview uses it. Green dashed lines on the clicks chart mark days changes went live. The always-empty Rating / Local pack tiles are replaced by "Changes live".
+  - The per-site and per-city overview routes now report Search Console errors (`gsc_error`, `error`) instead of answering with empty data.
+  - Site Keywords: new filters for position band (1–3, 4–10, 11–20, 21+, not ranking), has page, and keyword text (also from `?q=`). "N pages compete" has a **Fix competing pages** button.
+  - Dashboard home: **Plan page** on each missing service × city (creates one new_content opportunity per URL; `POST /seo-agent/sites/:id/page-plan`), and **Find** on each wasted keyword (opens it in Site Keywords).
+
+Roll-out: run the changed hp SQL `20261229e` (it now also adds `quote`, `quote_attribution`; still unrun). Deploy agent, hp-backend, server and dashboard together.

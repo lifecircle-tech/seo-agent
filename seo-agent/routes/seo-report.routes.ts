@@ -14,7 +14,8 @@ const VALID_TYPES: ReportType[] = ["backlinks", "sitemap_ads", "missing_pages"];
 
 const router = Router();
 
-router.get("/weekly", async (req: Request, res: Response) => {
+// Step 0 (G3): was open to anyone
+router.get("/weekly", requireAuth, async (req: Request, res: Response) => {
   try {
     const reports = await getAllLatestSeoReport();
     res.json({ success: true, reports });

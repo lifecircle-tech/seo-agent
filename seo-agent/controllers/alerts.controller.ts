@@ -57,12 +57,38 @@ export async function createAlert(
 }
 
 // ── BULK CREATE ───────────────────────────────────────────────────────
+const alertKey = (a: { site_id: number; module: string; title: string }) => `${a.site_id}|${a.module}|${String(a.title).trim().toLowerCase()}`;
+
+async function withoutOpenDuplicates<T extends { site_id: number; module: string; title: string }>(items: T[]): Promise<T[]> {
+  const seen = new Set<string>();
+  try {
+    const siteIds = [...new Set(items.map((i) => i.site_id))];
+    const [rows] = await pool.query<any[]>(
+      `SELECT site_id, module, title FROM alerts WHERE status = 'open' AND site_id IN (${siteIds.map(() => "?").join(",")})`,
+      siteIds,
+    );
+    for (const r of rows as any[]) seen.add(alertKey(r));
+  } catch (err: any) {
+    logger.warn(`[alerts] duplicate check skipped: ${err?.message}`);
+  }
+  return items.filter((i) => {
+    const k = alertKey(i);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
 export async function bulkCreateAlerts(
   items: Pick<
     Alert,
     "id" | "site_id" | "module" | "severity" | "title" | "details"
   >[],
 ): Promise<{ inserted: number; ids: string[] }> {
+  if (items.length === 0) return { inserted: 0, ids: [] };
+
+  // Step 9c (G14): the daily checks raised the same alert again every day. An alert whose site, module and
+  // title match one that is still open is not inserted again (nor twice in one batch).
+  items = await withoutOpenDuplicates(items);
   if (items.length === 0) return { inserted: 0, ids: [] };
 
   const placeholders = items

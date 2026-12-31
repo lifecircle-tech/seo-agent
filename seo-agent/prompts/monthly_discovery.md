@@ -48,6 +48,9 @@ PRIORITIZATION
     fixable CTR/position issue.
   - 2: moderate volume, content gap, or decay issues.
   - 3: low volume or minor/optional improvements.
+- Each keyword carries lead_gap_weight (0.2-1): how far its city is below its daily lead
+  target. The keyword list is already sorted with it. Between similar opportunities, the
+  one with the higher lead_gap_weight gets the higher priority.
 - Sort the final output by priority (HIGH first).
 
 Return ONLY a JSON object matching following structure:
