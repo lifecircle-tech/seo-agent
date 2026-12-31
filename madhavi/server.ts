@@ -1,6 +1,8 @@
 import type { Express, Request, Response } from "express";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isCaregiverPhoneNumber } from "./services/lc-caregivers.service";
+import { agentTakesTurn } from "./services/agentTurn.rules";
+import { caseReply, openCases, postCaseNews } from "./services/cases.service";
 import { isLCMemberPhoneNumber } from "./services/lc-caremanager.service";
 import {
   startAgent as tenantAgent,
@@ -266,7 +268,12 @@ cron.schedule(
   "0 10,16 * * *",
   async () => {
     try {
-      const chats = await getActiveEscalationChats();
+      // With a ticket that has an owner and a date, hp-backend tells the caregiver: no run needed.
+      const all = await getActiveEscalationChats();
+      const chats: typeof all = [];
+      for (const c of all) {
+        if (!(await openCases(c.hp_unique_id)).some((t) => t.owner && t.reply_by)) chats.push(c);
+      }
       await runFollowUps("Escalation follow-up", chats, "escalation_follow_up");
     } catch (err) {
       logger.error("Escalation follow-up failed:", err);
@@ -303,6 +310,13 @@ if (process.env.CRON_ENABLED !== "false") {
     },
     { timezone: "Asia/Kolkata", name: "Recruitment booking sync", noOverlap: true },
   );
+}
+
+// Every 5 minutes: what happened on a ticket (told, solved, late, please call) goes into its Slack thread.
+if (process.env.CRON_ENABLED !== "false") {
+  cron.schedule("*/5 * * * *", () => postCaseNews().then(() => undefined).catch((err) => { logger.error("Ticket news failed:", err); }), {
+    timezone: "Asia/Kolkata", name: "Ticket news to Slack", noOverlap: true,
+  });
 }
 
 // Hourly at :05 IST: support-triage hand-offs past their deadline with no staff reply are listed in their Slack
@@ -509,6 +523,7 @@ export async function madhavi_server(app: Express) {
       if (reg_route === "CONTACT") {
         const reg_phone = String(body.chat.phone);
         const reg_text = String(body.message?.text || "");
+        agentTakesTurn(reg_phone);
         // Every message counts (an answer each), so no debounce: runContactReply queues them per chat.
         void runContactReply(chat_id, reg_phone, reg_text);
         res.sendStatus(200);
@@ -516,6 +531,7 @@ export async function madhavi_server(app: Express) {
       }
       if (reg_route === "REG") {
         const reg_phone = String(body.chat.phone);
+        agentTakesTurn(reg_phone);
         scheduleAgentRun(chat_id, () => runRegAgentForChat(chat_id, reg_phone), REG_AGENT_DEBOUNCE_MS);
         res.sendStatus(200);
         return;
@@ -534,6 +550,8 @@ export async function madhavi_server(app: Express) {
         if (is_LC_caregiver) {
           const hp_unique_id = is_chat_exists.hp_unique_id;
           const phone = String(body.chat.phone);
+          // Noted before any await: support triage gets the same message and must not answer it too.
+          agentTakesTurn(phone);
 
           // A reply to a job offer stops it from going 'no_response';
           // recorded before the agent run so its context is current.
@@ -546,6 +564,9 @@ export async function madhavi_server(app: Express) {
             async (id) => {
               if (await handleInboundOptOut({ chat_id: id, hp_unique_id, phone }))
                 return;
+              // The answer to an update on their ticket ("Is this solved?"): hp-backend has handled it.
+              const said = String(body.message?.text || "");
+              if (await caseReply({ hp_unique_id, channel: "wa_business", text: said })) return;
               // An unfinished care plan check: its agent takes the reply (it hands anything else to the team).
               const planCheck = await planCheckAgentFor(hp_unique_id, phone).catch(() => null);
               if (planCheck) return lcAgent(id, planCheck, "caregiver_message");

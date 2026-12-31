@@ -4,15 +4,12 @@ import {
   getSupportTypeModel,
 } from "../models/lc-support.model";
 
-interface CreateSupportTicket {
-  user_id: number;
-  support_id: number;
-  from_date?: string;
-  to_date?: string;
-  amount?: number;
-  title: string;
-  description: string;
-}
+import { linkTicketToChat } from "../../madhavi/services/triage.backends";
+import {
+  ticketForAgent,
+  ticketPayload,
+  type SupportTicketInput,
+} from "./lc-support.rules";
 
 async function getSupportTypes() {
   const support_list = await getSupportTypeModel("hpapp");
@@ -26,30 +23,16 @@ async function getSupportTypes() {
   return support_types;
 }
 
-async function createSupportTicket(data: CreateSupportTicket) {
+async function createSupportTicket(data: SupportTicketInput) {
   try {
-    let payload = {
-      user_id: data.user_id,
-      support_id: data.support_id,
-      title: data.title,
-      description: data.description,
-    } as Record<string, unknown>;
-
-    if (data.support_id == 7) {
-      payload.request_param1 = data.amount;
-    } else if (data.support_id == 8) {
-      payload.request_param1 = data.from_date;
-      payload.request_param2 = data.to_date;
-    } else if (data.support_id == 9) {
-      payload.request_param1 = data.from_date;
-    }
-
-    console.log("payload", payload);
-
-    // return { ticket_id: 1233, status: "success" };
-    const result = await createSupportTicketModel(data);
+    const result = await createSupportTicketModel(ticketPayload(data));
     if (result) {
-      return { ticket_id: result, status: "success" };
+      // Owner, due date and the chat it came from (hp-backend app/cg-cases). Off or failing: the ticket is raised all the same.
+      const followed = await linkTicketToChat({ ticket_id: Number(result), channel: "wa_business" });
+      return {
+        ticket_id: result, status: "success",
+        ...(followed?.due_at ? { reply_by: followed.due_at.slice(0, 10), owner: followed.owner_queue ?? undefined } : {}),
+      };
     }
 
     throw new Error("Something went wrong");
@@ -63,25 +46,9 @@ async function getCaregiverSupportTickets(cg_user_id: number) {
   try {
     const tickets = await getCaregiversSupportTicketListModel(cg_user_id);
 
-    const support = tickets.map((s) => ({
-      ticket_id: s.id,
-      support_id: s.support_type_id,
-      title: s.title,
-      description: s.description,
-      status: s.status == 18 ? "open" : "closed",
-      created_on: s.created_on,
-      ...(s.support_type_id == 7
-        ? { amount: s.request_param1 }
-        : s.support_type_id == 8
-          ? { from: s.request_param1, to: s.request_param2 }
-          : s.support_type_id == 9
-            ? { from: s.request_param1 }
-            : {}),
-    }));
-
-    return support;
+    return tickets.map(ticketForAgent);
   } catch (err: any) {
-    console.log("create_support_ticket", err);
+    console.log("get_caregiver_support_requests", err);
     return "error fetching support tickets";
   }
 }

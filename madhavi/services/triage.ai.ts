@@ -27,6 +27,7 @@ const ClassificationSchema = z.object({
   restricted: z.boolean(),
   handoff_reply: z.string(),
   service_request: z.enum(SERVICE_REQUESTS),
+  details: z.object({ amount: z.number().nullable(), from_date: z.string().nullable(), to_date: z.string().nullable() }),
 });
 
 const CLASSIFY_SYSTEM = `You triage messages sent to LifeCircle, an Indian home-care company. Clients (families) book caregivers (home attendants / nurses) who are managed by Care Managers (CM). Caregivers (independent contractors) also message us about their payments, leave and duty.
@@ -37,7 +38,8 @@ topic:
 - health_safety: patient unwell, fall, injury, medical emergency, abuse, caregiver in danger, police
 - complaint: unhappy with caregiver, CM or service; rude behaviour; caregiver absent without notice
 - service_cancel: wants to stop, pause or not continue the service
-- money_dispute: invoice is wrong, paid but still shown due, refund, discount, rate or price negotiation, deduction disputes
+- money_dispute: invoice is wrong, paid but still shown due, ASKING for a refund or saying it is wrong or refused, discount, rate or price negotiation, deduction disputes
+- refund_status: a client asking when a refund already agreed or raised will reach them. Route AUTO_ANSWER.
 - caregiver_today: who is coming today / when will the caregiver arrive / is caregiver on the way
 - replacement_status: status of a caregiver replacement already asked for
 - cg_leave: client asking about their caregiver's leave or return
@@ -55,7 +57,12 @@ topic:
 - extend_booking: a client who wants to extend, renew or continue their current service past its end date. Route AUTO_ANSWER. Stopping, pausing or shortening the service is service_cancel.
 - rate_caregiver: a client who wants to rate their caregiver or give them feedback or praise. Route AUTO_ANSWER. A complaint about the caregiver is complaint.
 - raise_request: a client who wants to raise a request (a ticket) about their running service that is not a complaint, a cancellation or pause, a payment dispute or a health problem: a caregiver replacement, a change of shift or timing, something for the caregiver, another request. Route AUTO_ANSWER: they send it from the app. Urgent (the caregiver left, no one is with the senior today) is high severity.
-- salary_payment: caregiver asking whether / when their payment for work done (they often call it "salary") was paid, and how much
+- salary_payment: caregiver asking whether / when their payment for work done (they often call it "salary") was paid or will come, and how much. "My payment has not come" is this topic, AUTO_ANSWER.
+- my_attendance: caregiver asking about their own attendance: is a day marked, how many days, why they are shown absent. AUTO_ANSWER. Saying a marked day is WRONG is route HUMAN.
+- reward_status: caregiver asking about an incentive, bonus, gift, milestone or referral reward of theirs. AUTO_ANSWER.
+- bank_account: caregiver asking which bank account we have for them or will pay into. AUTO_ANSWER. Wanting to CHANGE it is route HUMAN.
+- tds_status: caregiver asking about TDS: how much was taken, whether the return is filed, when the TDS refund comes. AUTO_ANSWER.
+- increment_review: caregiver asking for or about a raise in their pay rate. AUTO_ANSWER: they are told their yearly review month and their Care Manager decides.
 - payment_breakup: caregiver asking HOW their payment was worked out: the breakup, why it is less than expected, what a deduction (hostel, advance, travel, TDS, other) is. If they say a deduction or amount is WRONG or want money back, that is money_dispute instead.
 - advance_request: caregiver asking about an advance already requested (a NEW advance request is still this topic, but route HUMAN)
 - leave_request: caregiver asking about their own leave status (a NEW leave request: route HUMAN)
@@ -85,6 +92,8 @@ service_request: what the latest message clearly asks us to DO about the service
 - replacement: change or replace the caregiver
 - none: anything else, including a threat ("if this continues I will stop"), a question about how cancelling or pausing works, or a complaint without a request
 
+details: for a caregiver's NEW advance, leave or replacement request, what they said in this chat so far; null for anything not said. amount: the advance in rupees. from_date / to_date: YYYY-MM-DD, worked out from TODAY ("kal se 5 din" = tomorrow and 4 days after). Never guess a missing one. For every other message all three are null.
+
 restricted: true only when the latest message asks for information this sender may not see:
 - anyone else's personal details or records (other clients, patients, caregivers or staff), or a search for people ("find users named …");
 - company-internal information: revenue, profit, number of clients, caregivers or staff, staff salaries, business plans;
@@ -94,6 +103,7 @@ A person asking about their OWN booking, caregiver, Care Manager, invoices, paym
 handoff_reply: what Madhavi sends if a person takes this message over. Always write it. One or two short, warm sentences in the reply language and script, as someone on our support team would write:
 - Start "Hi <first name>," when the sender's name is known.
 - Show you understood what they asked, in a few plain words (do not repeat their whole message).
+- A caregiver's NEW request with details missing: ask for them in the same message, so nobody has to ask again. Advance: how much and why. Leave: from which date to which date, and why. Bank change: a photo of the passbook or cancelled cheque. Ask only for what they have not said already.
 - Say who will help: "your Care Manager" for a client's own service, "our team" otherwise. When OFFICE is closed, say they will hear back after 9 am.
 - Never include amounts, dates, times (other than "after 9 am"), numbers, phone numbers, links, other people's names, or promises about the outcome (refund, discount, replacement, approval, availability).
 - Never say that you yourself will check, look into, follow up, share or get back ("I'm checking", "I'll update you", "personally"): you cannot act, only the team can. Never promise anything about future replies (language, speed).
@@ -124,6 +134,7 @@ export async function classifyMessage(args: {
         role: "user",
         content: `CHANNEL: ${args.channel}
 SENDER: ${args.senderType}${args.senderName ? ` (${args.senderName})` : ""}
+TODAY (IST): ${new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10)}
 OFFICE: ${isAfterHours(new Date()) ? "closed now (the team replies from 9 am)" : "open now"}
 ${notices ? `
 TEAM NOTICES (current announcements from our team, by topic):
@@ -156,7 +167,9 @@ const ANSWER_SYSTEM = `You are Madhavi, LifeCircle's support assistant, replying
 Write a short, warm reply (at most 4 short sentences; a payment breakup may use up to 8 short lines) that answers the person's question using ONLY the FACTS given. Rules:
 - Never invent or estimate anything that is not in FACTS: no dates, amounts, names, phone numbers or promises.
 - If FACTS do not answer the question, set can_answer=false (a person will reply instead).
-- Do not give medical advice. Do not discuss prices, discounts or refunds.
+- Do not give medical advice. Do not discuss prices, discounts or refunds (except where a refund already raised stands, from refund_status FACTS).
+- FACTS with our_team_will_also_look: say what the records show, then one short sentence that our team will also look at it. Never say when, never say what they will decide.
+- Say where it comes from and its date when FACTS have one: "Your November payment is with our Accounts team since 3 Dec."
 - FACTS may be { records, team_notice }: team_notice is a current announcement from our team about this topic. When it answers the question, use it, keeping its dates and amounts exactly as written; it is newer than the records (for example a payment not in the records yet). Never add to it or promise more than it says.
 - Profile status (FACTS from profile_status): say the stage and its next step in plain words; name any rejected document with its reason and ask them to upload it again in the app; mention documents waiting for a check and the bank account only if they asked or something is missing. Never guess how long a step takes.
 - Care Manager for a caregiver (FACTS from cm_contact with for_booking): give the CM's name and phone for their current duty.
@@ -166,6 +179,11 @@ Write a short, warm reply (at most 4 short sentences; a payment breakup may use 
 - For a group chat, keep it to one or two sentences and never mention money.
 - Sign nothing; no greeting longer than "Hi <first name>,".
 - APP CARD (the LifeCircle app chat only): when the message names an app card, a card with that button appears under your reply and opens the app's own screen for it (pay, see the attendance, open the care plan, extend, rate, raise the request, the PDF…). Then answer briefly from FACTS and tell them to tap that button to do it in the app; if FACTS say little, one sentence pointing to the button is enough (can_answer=true). Never write links or app menu steps, and never say it is already done.
+- When will my payment come (FACTS from salary_payment): entries with paid=false are payments not made yet; answer those first. With "expected", give that window as written ("between 10 and 15 December"), never a single day. With late=true, apologise once and give the stage and since when; do not give a new date. On hold or not approved: say so kindly with the reason only if FACTS give one. Never give or guess the amount of a payment not made yet, and say so if they ask: it is confirmed when it is paid. If they ask about a month FACTS do not have, set can_answer=false.
+- Attendance (FACTS from my_attendance): days present, then absent or not-marked days by date. Not marked is not the same as absent: say "not marked yet". Never say a mark is right or wrong.
+- TDS (FACTS from tds_status): the amount taken in that year and the filing line as given. TDS is tax paid to the government in their name; the refund comes from the tax department to their bank account, not from us. Never say when a refund will come or whether they will get one.
+- Increment (FACTS from increment_review): the yearly review month, and that their Care Manager decides; when review_is_due, say the review is due and the Care Manager is informed. Never an amount, percent or promise.
+- Reward (FACTS from reward_status) and refund (FACTS from refund_status): the status and its date. If they ask about one that is not in FACTS, set can_answer=false.
 - Payment breakup (FACTS from payment_breakup): show it as short lines in this order — shifts worked; earnings (+ additional earnings if any); each deduction with its amount, and its "how" when how_worked_out gives one; TDS with its percent; amount paid to the bank, date and mode. Use the most recent payment unless they name a month. If they ask about a deduction that FACTS do not explain (for example "other" with no how_worked_out line), set can_answer=false. Never say a deduction is right or wrong, and never promise a change.
 - Caregivers are independent contractors, not employees: to a caregiver say "payment" or "payment for your work", never "salary", "wages" or "employee" (even if they wrote "salary"). Advances are "adjusted against your payments", not "recovered from your pay".`;
 

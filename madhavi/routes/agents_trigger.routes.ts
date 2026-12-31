@@ -1,4 +1,6 @@
-import { Router } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { isValidInternalToken } from "../../middleware/auth.middleware.js";
 import { runRegistrationManager } from "../orchestrators/lc-orchestrator";
 import { logger } from "../utils/logger";
 import { config } from "../config/config";
@@ -8,7 +10,20 @@ const router = Router();
 
 // base path - '/madhavi/agents'
 
-router.post("/registration", async (req, res) => {
+/** hp-backend's Bearer MADHAVI_TRIAGE_TOKEN, or this service's own x-internal-token. Unset → refused. */
+function requireServer(req: Request, res: Response, next: NextFunction): void {
+  const expected = process.env.MADHAVI_TRIAGE_TOKEN || "";
+  const given = String(req.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  const sha = (v: string) => createHash("sha256").update(v).digest();
+  if (isValidInternalToken(req.headers["x-internal-token"]) || (expected && given && timingSafeEqual(sha(given), sha(expected)))) {
+    next();
+    return;
+  }
+  logger.warn("[registration] refused: no valid server token");
+  res.status(401).json({ error: "unauthorized" });
+}
+
+router.post("/registration", requireServer, async (req, res) => {
   const body = req.body;
   logger.debug("[registration]", body);
   // The AI registration agent replaces the old registration manager (plan D18): with it on, the old

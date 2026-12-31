@@ -1,4 +1,5 @@
-import { Router } from "express";
+import { Router, type NextFunction, type Response } from "express";
+import { requireAuth, type AuthRequest } from "../../middleware/auth.middleware.js";
 import tenantRoutes from "./tenant.routes.js";
 import employeeRoutes from "./employee.routes.js";
 import caregiverRoutes from "./caregiver.routes.js";
@@ -23,25 +24,36 @@ import agentsTriggerRoutes from "./agents_trigger.routes.js";
 // Note: only the active-tools list is exposed for mcp_tools by design.
 const router = Router();
 
-router.use("/tenant", tenantRoutes);
-router.use("/employees", employeeRoutes);
-router.use("/caregivers", caregiverRoutes);
-router.use("/credentials", credentialsRoutes);
-router.use("/agent", agentRoutes);
-router.use("/agent-prompt", agentPromptRoutes);
-router.use("/agent-tool-access", agentToolAccessRoutes);
-router.use("/agent-document-tools", agentDocumentToolsRoutes);
-router.use("/agent-skill-tools", agentSkillToolsRoutes);
-router.use("/agent-documents-access", agentDocumentsAccessRoutes);
-router.use("/agent-skills-access", agentSkillsAccessRoutes);
-router.use("/tenant-agent-prompt", tenantAgentPromptRoutes);
-router.use("/tenant-agent-access", tenantAgentAccessRoutes);
-router.use("/tenant-agent-tool-access", tenantAgentToolAccessRoutes);
-router.use("/tenant-agent-tokens-usage", tenantAgentTokensUsageRoutes);
-router.use("/mcp-tool", mcpToolsRoutes);
-router.use("/agent-audit", agentAuditRoutes);
+// Security review 2026-12-30 (C3): only /agent-log checked for a login. The guard is on each mount, not
+// on the whole router: /madhavi/agents/* is server-to-server, with its own tokens (agents_trigger.routes
+// and madhavi/server.ts), and a router-wide guard would refuse those calls.
+// A web login always carries user and company; other tokens signed with the same secret do not.
+function requireStaff(req: AuthRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (req.internal || (req.user?.userId && req.user?.companyId)) return next();
+    res.status(401).json({ success: false, logout: true, error: "Authentication required. Please log in." });
+  });
+}
+
+router.use("/tenant", requireStaff, tenantRoutes);
+router.use("/employees", requireStaff, employeeRoutes);
+router.use("/caregivers", requireStaff, caregiverRoutes);
+router.use("/credentials", requireStaff, credentialsRoutes);
+router.use("/agent", requireStaff, agentRoutes);
+router.use("/agent-prompt", requireStaff, agentPromptRoutes);
+router.use("/agent-tool-access", requireStaff, agentToolAccessRoutes);
+router.use("/agent-document-tools", requireStaff, agentDocumentToolsRoutes);
+router.use("/agent-skill-tools", requireStaff, agentSkillToolsRoutes);
+router.use("/agent-documents-access", requireStaff, agentDocumentsAccessRoutes);
+router.use("/agent-skills-access", requireStaff, agentSkillsAccessRoutes);
+router.use("/tenant-agent-prompt", requireStaff, tenantAgentPromptRoutes);
+router.use("/tenant-agent-access", requireStaff, tenantAgentAccessRoutes);
+router.use("/tenant-agent-tool-access", requireStaff, tenantAgentToolAccessRoutes);
+router.use("/tenant-agent-tokens-usage", requireStaff, tenantAgentTokensUsageRoutes);
+router.use("/mcp-tool", requireStaff, mcpToolsRoutes);
+router.use("/agent-audit", requireStaff, agentAuditRoutes);
 router.use("/agent-log", agentLogRoutes);
-router.use("/recruitment", recruitmentRoutes);
+router.use("/recruitment", requireStaff, recruitmentRoutes);
 router.use("/agents", agentsTriggerRoutes);
 
 export default router;

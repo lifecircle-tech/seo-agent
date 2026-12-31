@@ -3,7 +3,7 @@
 //   hp-backend    TRIAGE_HP_URL      (e.g. http://127.0.0.1:4000)  /internal/chat-triage/*
 // Both use the bearer MADHAVI_TRIAGE_TOKEN. Calls never throw: { ok, status, data }.
 import { logger } from "../utils/logger";
-import type { TriageChannel, ChatState, TicketResult, LeadOwner } from "./triage.rules";
+import type { TriageChannel, ChatState, TicketResult, LeadOwner, CaseTicket } from "./triage.rules";
 
 const TIMEOUT_MS = 15000;
 
@@ -13,7 +13,7 @@ export interface CallResult<T = any> {
   data: T | null;
 }
 
-async function call<T = any>(base: string | undefined, path: string, method: "GET" | "POST", body?: unknown): Promise<CallResult<T>> {
+async function call<T = any>(base: string | undefined, path: string, method: "GET" | "POST", body?: unknown, timeoutMs = TIMEOUT_MS): Promise<CallResult<T>> {
   const token = process.env.MADHAVI_TRIAGE_TOKEN;
   if (!base || !token) return { ok: false, status: 0, data: null };
   try {
@@ -21,7 +21,7 @@ async function call<T = any>(base: string | undefined, path: string, method: "GE
       method,
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     let data: any = null;
     try { data = await res.json(); } catch { data = null; }
@@ -33,7 +33,7 @@ async function call<T = any>(base: string | undefined, path: string, method: "GE
 }
 
 const server = (path: string, method: "GET" | "POST", body?: unknown) => call(process.env.TRIAGE_SERVER_URL, path, method, body);
-const hp = (path: string, method: "GET" | "POST", body?: unknown) => call(process.env.TRIAGE_HP_URL, path, method, body);
+export const hp = (path: string, method: "GET" | "POST", body?: unknown, timeoutMs?: number) => call(process.env.TRIAGE_HP_URL, path, method, body, timeoutMs);
 
 // ── App chat for the registration agent (step 9) ─────────────────────────────────
 /** The thread's last messages, oldest first, with { attachment: {id, kind, mime} } on photos / PDFs. */
@@ -144,6 +144,13 @@ export async function getContext(channel: TriageChannel, ref: string): Promise<{
   return (await getConversation(channel, ref)).messages;
 }
 
+/** What staff typed to this WhatsApp number in the last 14 days. Empty when the server cannot be asked. */
+export async function getStaffReplies(wa_id: string): Promise<{ timestamp: string | null; by: string | null; text: string }[]> {
+  if (!/^\d{11,15}$/.test(wa_id)) return [];
+  const r = await server("/internal/api/wa-triage/staff-messages", "POST", { wa_id });
+  return r.ok && Array.isArray(r.data?.data?.messages) ? r.data.data.messages : [];
+}
+
 /**
  * A PCA lead's hand-off → a reply in the lead's Slack booking thread (server lead-note, posted by the
  * leads bot). false when it could not go (no thread, Slack refused, server down): post it elsewhere.
@@ -152,6 +159,17 @@ export async function postLeadNote(ref: string, text: string): Promise<boolean> 
   const r = await server(`/internal/api/wa-triage/conversations/${ref}/lead-note`, "POST", { text: text.slice(0, 3000) });
   if (!r.ok) logger.error(`[triage backends] lead note for #${ref} not posted: ${r.status} ${r.data?.code || ""}`);
   return r.ok;
+}
+
+export interface LeadReply { handled: boolean; text?: string; person?: string; summary?: string }
+/**
+ * Is this the answer to one of our messages to a care-advisor lead (hp-backend app/lead-outreach)? handled = send `text`
+ * and stop; person = a person answers (price, complaint, medical, "call me"). Off or not reachable: the usual way.
+ */
+export async function leadReply(x: { user_id?: number | null; phone?: string | null; channel: TriageChannel; text: string | null }): Promise<LeadReply> {
+  if (x.channel !== "wa_business" || !x.text?.trim() || (!x.user_id && !x.phone)) return { handled: false };
+  const r = await hp("/internal/lead-outreach/reply", "POST", x, 45000); // the answer is read by AI
+  return r.ok && r.data ? r.data : { handled: false };
 }
 
 export interface CmAlertResult { sent: boolean; cm_name: string | null; reason: string | null }
@@ -173,11 +191,43 @@ export async function alertCareManager(a: {
 }
 
 export async function lookupFacts(audience: "client" | "caregiver", topic: string, id: number) {
+  const r = await lookupRecords(audience, topic, id);
+  return r === undefined ? undefined : r.facts;
+}
+
+/**
+ * The same, with `needs_person`: a short reason when the records can be told but a person must also look
+ * (a late or refused payment, a day not marked, …). undefined = records not reachable.
+ */
+export async function lookupRecords(
+  audience: "client" | "caregiver", topic: string, id: number,
+): Promise<{ facts: any; needs_person: string | null } | undefined> {
   const r = audience === "client"
     ? await server("/internal/api/wa-triage/lookup", "POST", { topic, user_id: id })
     : await hp("/internal/chat-triage/lookup", "POST", { topic, hp_unique_id: id });
   if (!r.ok) return undefined;
-  return audience === "client" ? (r.data?.data?.facts ?? null) : (r.data?.facts ?? null);
+  const d = audience === "client" ? r.data?.data : r.data;
+  return { facts: d?.facts ?? null, needs_person: d?.needs_person ? String(d.needs_person).slice(0, 300) : null };
+}
+
+/**
+ * A ticket for a caregiver's message that needs work, or the one already open for it (hp-backend app/cg-cases).
+ * → { ticket, existing } | { skipped: why } | null when it failed.
+ */
+export async function openCaregiverTicket(body: {
+  channel: string; conversation_ref: string; hp_unique_id: number; topic: string; service_request?: string | null;
+  summary: string; message: string; reason?: string | null; details?: unknown;
+}): Promise<{ ticket?: CaseTicket; existing?: boolean; skipped?: string } | null> {
+  const r = await hp("/internal/chat-triage/tickets/caregiver", "POST", body);
+  return r.ok ? r.data : null;
+}
+
+/** Join a ticket to its chat: owner and due date. Without conversation_ref, the person's WhatsApp chat is found by hp-backend. */
+export async function linkTicketToChat(body: {
+  ticket_id: number; channel: string; conversation_ref?: string; topic?: string; message?: string;
+}): Promise<CaseTicket | null> {
+  const r = await hp("/internal/chat-triage/tickets/link", "POST", body);
+  return r.ok ? (r.data?.ticket ?? null) : null;
 }
 
 /**

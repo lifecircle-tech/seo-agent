@@ -404,6 +404,9 @@ async function getCaregiversPaymentsDetailsModel(cg_id: number) {
     JOIN life_cg_personal lcp ON lcp.cg_id = cpa.cg_id
     LEFT JOIN life_cg_payment_op cpo ON cpo.pay_op_id = cpa.pay_op_id
     WHERE lcp.cg_unique_id = ?
+      -- paid rows only: a reversed payment did not reach them, and "recovery" is money taken back
+      AND cpa.pay_ac_status = 1 AND cpa.revertback_reason IS NULL
+      AND LOWER(COALESCE(cpa.pay_ac_mode, '')) <> 'recovery'
     ORDER BY cpo.created_on DESC
     LIMIT 5
     `,

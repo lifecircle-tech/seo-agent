@@ -20,6 +20,12 @@ import {
 import { getBookingDetails } from "../services/lc-booking.service.js";
 import { getCarejobsCandidates } from "../services/lc_booking.service.js";
 import { logger } from "../../madhavi/utils/logger.js";
+import { lookupRecords } from "../../madhavi/services/triage.backends.js";
+
+const CAREGIVER_RECORD_TOPICS = [
+  "salary_payment", "my_attendance", "reward_status", "bank_account", "tds_status", "increment_review",
+  "leave_request", "advance_request",
+] as const;
 
 // Caregiver tools
 export function registerCaregiver(server: McpServer) {
@@ -448,6 +454,46 @@ export function registerCaregiversPayment(server: McpServer) {
   );
 }
 
+/** Answers from the caregiver's own records: the same lookups support triage uses (hp-backend chatTriage.lookup.js). */
+export function registerCaregiverRecords(server: McpServer) {
+  server.registerTool(
+    "get_caregiver_records",
+    {
+      title: "Caregiver Records",
+      description:
+        "What our records say on one topic, for the caregiver you are chatting with. " +
+        "salary_payment: payments made, and where a payment not made yet stands (use this for 'my payment has not come'). " +
+        "my_attendance: days present, absent, not marked, this month and last. " +
+        "reward_status: incentive, milestone and referral rewards. bank_account: the account we have, last 4 digits. " +
+        "tds_status: TDS taken per year and its filing. increment_review: the yearly pay review month. " +
+        "leave_request, advance_request: requests already made and their status. " +
+        "Say what the records show and the date in them. Never give the amount of a payment not made yet, a date that is not in the facts, or an increment amount. " +
+        "needs_person set, or facts null: also report it to the team with report_to_slack; needs_person is for the team, never quote it to the caregiver. " +
+        "reachable false: say you cannot see the records just now, and report it.",
+      inputSchema: {
+        cg_id: z.number().describe("hp_unique_id of the caregiver in this chat, never anyone else"),
+        topic: z.enum(CAREGIVER_RECORD_TOPICS),
+      },
+      outputSchema: z.object({
+        topic: z.string(),
+        reachable: z.boolean(),
+        facts: z.array(z.record(z.string(), z.unknown())).nullable(),
+        needs_person: z.string().nullable(),
+      }),
+    },
+    async ({ cg_id, topic }) => {
+      const r = await lookupRecords("caregiver", topic, cg_id);
+      const out = {
+        topic,
+        reachable: r !== undefined,
+        facts: Array.isArray(r?.facts) ? r.facts : null,
+        needs_person: r?.needs_person ?? null,
+      };
+      return { content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out };
+    },
+  );
+}
+
 // Tools for support ticket
 export function registerSupportTicket(server: McpServer) {
   server.registerTool(
@@ -496,6 +542,8 @@ export function registerSupportTicket(server: McpServer) {
       outputSchema: z.object({
         ticket_id: z.number().optional(),
         status: z.string(),
+        reply_by: z.string().optional().describe("Date (YYYY-MM-DD) by which they get an answer: tell them this date, and no other"),
+        owner: z.string().optional().describe("Who answers: accounts, cm (Care Manager), caregiver_team, placement or support"),
       }),
     },
     async ({
@@ -518,8 +566,10 @@ export function registerSupportTicket(server: McpServer) {
       });
 
       const structured = {
-        ticket_id: result.ticket_id || undefined,
+        ticket_id: "ticket_id" in result ? result.ticket_id || undefined : undefined,
         status: result.status,
+        reply_by: "reply_by" in result ? result.reply_by : undefined,
+        owner: "owner" in result ? result.owner : undefined,
       };
 
       return {
@@ -534,7 +584,7 @@ export function registerSupportTicket(server: McpServer) {
     {
       title: "Get Caregiver Support Requests",
       description:
-        "Get list of active support requests/tickets raised by caregiver with title, description, status (open/closed) and created date",
+        "Get the caregiver's last 5 support requests/tickets: title, description, status and created date. status: open = nobody has started, in_progress = the team is working on it (NOT closed), closed = the team finished it. staff_note is the team's internal note: use it to know the result and tell it politely in your own words. Never quote it, and leave out client names, accusations, health details and amounts that are not in the caregiver's records",
       inputSchema: {
         cg_user_id: z.number(),
       },
@@ -546,7 +596,8 @@ export function registerSupportTicket(server: McpServer) {
               support_id: z.number(),
               title: z.string(),
               description: z.string(),
-              status: z.enum(["open", "closed"]),
+              status: z.enum(["open", "in_progress", "closed", "unknown"]),
+              staff_note: z.string().optional(),
               from: z.string().optional(),
               to: z.string().optional(),
               amount: z.string().optional(),

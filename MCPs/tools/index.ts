@@ -6,6 +6,7 @@ import {
 import {
   registerCaregiver,
   registerCaregiversPayment,
+  registerCaregiverRecords,
   registerCareManager,
   registerClients,
   registerSupportTicket,
@@ -25,6 +26,7 @@ export function registerTools(server: McpServer) {
   registerCareManager(server);
   registerClients(server);
   registerCaregiversPayment(server);
+  registerCaregiverRecords(server);
   registerSupportTicket(server);
   registerBookings(server);
   registerSlackContext(server);

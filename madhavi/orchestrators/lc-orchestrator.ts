@@ -1,3 +1,7 @@
+import { getStaffReplies } from "../services/triage.backends";
+import { linkCaseThread, openCases } from "../services/cases.service";
+import { casesPrompt, isVaguePromise } from "../services/cases.rules";
+import { withStaffReplies } from "../services/staffReplies.rules";
 import "dotenv/config";
 import Anthropic from "@anthropic-ai/sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index";
@@ -90,7 +94,7 @@ For rest of the support type, no extra information is required.
 
 CONSTRAINTS:
 - Create support ticket only from support type list provided by 'get_support_types' tool.
-- Before creating support ticket, check if there is already an open support ticket for the same support type. If yes, do not create a new support ticket and inform the user that there is already an open support ticket for the same support type.
+- Before creating support ticket, check if there is already an open or in_progress support ticket for the same support type. If yes, do not create a new support ticket and inform the user that there is already an open support ticket for the same support type.
 `;
 
 const TOOLS_PROMPT = `\n
@@ -269,6 +273,8 @@ async function runLoop({
   mcp_tools.add("ask_missing_in_slack");
   mcp_tools.add("get_caregiver_support_requests");
   mcp_tools.add("record_messaging_opt_out");
+  // Payment stage, attendance, rewards, bank, TDS, increment: the lookups support triage answers from
+  if (hp_unique_id) mcp_tools.add("get_caregiver_records");
 
   // Templates are the only messages allowed outside WhatsApp's 24-hour
   // window, so an agent that can message can also send them.
@@ -286,6 +292,9 @@ async function runLoop({
     mcp_tools.add("read_slack_thread");
     mcp_tools.add("reply_in_slack_thread");
   }
+
+  // Their open tickets: who answers, by when
+  const cases_prompt = hp_unique_id ? casesPrompt(await openCases(hp_unique_id)) : "";
 
   // Job offers this caregiver has not finished answering
   const recruitment_prompt = hp_unique_id
@@ -380,6 +389,8 @@ async function runLoop({
 
   ${slack_context.prompt}
 
+  ${cases_prompt}
+
   ${recruitment_prompt}
 
   ${task_prompt}
@@ -409,6 +420,12 @@ async function runLoop({
   // most one post per run, and only after such a change.
   let recruitment_status_changed = false;
   const posted_threads = new Set<string>();
+  // The ticket raised and the report posted in this run belong together: an answer in that thread is the ticket's.
+  const run_case: { ticket_id?: number; channel?: string; ts?: string } = {};
+  const joinCaseThread = async () => {
+    if (run_case.ticket_id && run_case.ts) await linkCaseThread(run_case.ticket_id, run_case.channel, run_case.ts);
+  };
+  let vague_promise_returned = false;
   const auditAction = (action: AuditedAction & { output: string }) => {
     audited_actions.push(action);
     recordAgentAction(run_id, action);
@@ -535,9 +552,22 @@ async function runLoop({
           continue;
         }
 
+        // "We will update you soon" with no date: sent back once, to be said with the team and the date.
+        if (toolCall.name === "send_whatsapp_message" && !vague_promise_returned
+          && isVaguePromise(String((toolCall.input as Record<string, unknown>)["message"] ?? ""))) {
+          vague_promise_returned = true;
+          const why = "Not sent: it promises an update without a date. Say which team replies and by which date (from the open tickets or the ticket just raised). If there is no date, say only that you have informed the team, with no promise of 'soon'. Then send it again.";
+          auditAction({ tool_name: toolCall.name, action_type: "message_returned", input: toolCall.input, output: why, is_error: false });
+          toolResults.push({ type: "tool_result", tool_use_id: toolCall.id, content: JSON.stringify({ status: "not_sent", message: why }) });
+          continue;
+        }
+
         const result = await mcpClient.callTool({
           name: toolCall.name,
-          arguments: toolCall.input as Record<string, unknown>,
+          // Bank, TDS and payment records: always the caregiver in this chat, whatever id the model wrote.
+          arguments: toolCall.name === "get_caregiver_records"
+            ? { ...(toolCall.input as Record<string, unknown>), cg_id: Number(hp_unique_id) }
+            : toolCall.input as Record<string, unknown>,
         });
 
         // The SDK's inferred content type is a deeply nested union that TS
@@ -594,6 +624,11 @@ async function runLoop({
           }
         }
 
+        if (toolCall.name === "create_support_ticket" && !result.isError) {
+          const made = (toolOutputText.match(/"ticket_id"\s*:\s*"?(\d+)/) ?? [])[1];
+          if (made) { run_case.ticket_id = Number(made); await joinCaseThread(); }
+        }
+
         // Link the Slack thread the agent just opened to this caregiver, so
         // employee replies in it can be routed back to the conversation.
         const slack_purpose = SLACK_TOOL_PURPOSE[toolCall.name];
@@ -616,6 +651,7 @@ async function runLoop({
               thread_ts,
           );
           if (channel_id && thread_ts) {
+            if (slack_purpose === "report") { run_case.channel = channel_id; run_case.ts = thread_ts; await joinCaseThread(); }
             recordSlackThread({
               hp_unique_id,
               chat_id,
@@ -772,6 +808,15 @@ export async function startAgentConversation() {
   }
 }
 
+// The agent's own history plus what staff typed to the same number (WhatsApp inbox, Chat Support).
+async function chatWithStaffReplies(chat_id: string) {
+  const [history, staff] = await Promise.all([
+    getChatMessages(chat_id),
+    getStaffReplies(chat_id).catch(() => []),
+  ]);
+  return withStaffReplies(history, staff);
+}
+
 export async function startAgent(
   chat_id: string,
   agent_key: string,
@@ -780,7 +825,7 @@ export async function startAgent(
   const { mcpClient, anthropicTools } = await connectMcp();
 
   try {
-    const chat_history = await getChatMessages(chat_id);
+    const chat_history = await chatWithStaffReplies(chat_id);
 
     const cm_chat_record = await getCMChatByWaChatId(chat_id);
     const caregiver = await getCareGiverDetails(
@@ -810,7 +855,7 @@ export async function multiAgentRouter(chat_id: string) {
     input_schema: { type: "object" } as Anthropic.Tool.InputSchema,
   }));
 
-  const chat_history = await getChatMessages(chat_id);
+  const chat_history = await chatWithStaffReplies(chat_id);
   const messages = chat_history
     .slice(0, 6)
     .map((message): Anthropic.MessageParam => {
@@ -873,15 +918,15 @@ work — you only decide who should handle it.
     (block) => block.type === "tool_use",
   );
 
-  if (toolCalls.length === 0) {
-    // call welfare manager
-    startAgent(chat_id, "welfare_manager");
+  // Awaited, so the per-chat queue (server.ts triggerAgentRun) really waits for this run: without it a second
+  // message started a second run on the same chat, and the person got two replies.
+  const toolCall = toolCalls[0];
+  if (!toolCall) {
+    await startAgent(chat_id, "welfare_manager");
+    return;
   }
-
-  let toolCall = toolCalls[0];
   logger.log(`🤖 Claude requested tool [${toolCall.name}]`);
-
-  startAgent(chat_id, toolCall.name);
+  await startAgent(chat_id, toolCall.name);
 }
 
 const REGISTRATION_AGENT_KEY = "Caregiver_Registration_Manager";
