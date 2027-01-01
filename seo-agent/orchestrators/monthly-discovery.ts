@@ -406,16 +406,17 @@ async function runMonthlyDiscovery() {
     let siteKeywordsTotal = 0;
     let siteOpportunitiesTotal = 0;
 
-    let site_pages = (await getAllWPPages(site.site_id)) as any[];
-    site_pages = site_pages
-      .filter((page) => !page.redirecting_to)
-      .map((page) => ({
-        url: page.url,
-        type: page.type,
-        canonical: page.canonical,
-      }));
-
     try {
+      // Inside the try: one site's WordPress being down must not stop the other sites.
+      let site_pages = (await getAllWPPages(site.site_id)) as any[];
+      site_pages = site_pages
+        .filter((page) => !page.redirecting_to)
+        .map((page) => ({
+          url: page.url,
+          type: page.type,
+          canonical: page.canonical,
+        }));
+
       logger.info(`[city] Researching: ${site.brand_name}...`);
 
       // Finding competitors keywords gap
@@ -651,8 +652,7 @@ async function runMonthlyDiscovery() {
   logger.info(`[monthly-discovery] ══════════════════════════════════════════`);
 }
 
+/** Awaited, and a fatal error is thrown: the job runner then records how long it took and that it failed. */
 export async function monthlyDiscovery() {
-  runMonthlyDiscovery().catch((err) =>
-    logger.error(`[monthly-discovery] Fatal error`, err),
-  );
+  await runMonthlyDiscovery();
 }

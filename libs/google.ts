@@ -262,16 +262,17 @@ export async function getKeywordsSuggestionForDomain(
 
     const results = response?.data?.results;
 
-    return results.map((item) => ({
+    return (results ?? []).map((item) => ({
       keyword: item.text,
-      avgSearchVolume: item.keywordIdeaMetrics.avgMonthlySearches,
-      competition: item.keywordIdeaMetrics.competition,
-      competitionIndex: item.keywordIdeaMetrics.competitionIndex,
+      avgSearchVolume: item.keywordIdeaMetrics?.avgMonthlySearches,
+      competition: item.keywordIdeaMetrics?.competition,
+      competitionIndex: item.keywordIdeaMetrics?.competitionIndex,
       avgCpcMicros: item.keywordIdeaMetrics?.averageCpcMicros,
-      monthlySearches: item.keywordIdeaMetrics.monthlySearchVolumes,
+      monthlySearches: item.keywordIdeaMetrics?.monthlySearchVolumes,
     }));
   } catch (err: any) {
-    logger.error("KEYWORDS ERROR ", err);
+    logger.error("KEYWORDS ERROR (Google Ads keyword ideas)", err?.response?.data?.error?.message ?? err?.message);
+    return [];
   }
 }
 
@@ -321,7 +322,7 @@ export async function getKeywordsSuggestionForKeywords(
 
     const results = response?.data?.results;
 
-    return results.map((item) => ({
+    return (results ?? []).map((item) => ({
       keyword: item.text,
       avgSearchVolume: item.keywordIdeaMetrics?.avgMonthlySearches,
       competition: item.keywordIdeaMetrics?.competition,
@@ -330,7 +331,8 @@ export async function getKeywordsSuggestionForKeywords(
       monthlySearches: item.keywordIdeaMetrics?.monthlySearchVolumes,
     }));
   } catch (err: any) {
-    logger.error("KEYWORDS ERROR ", err.message);
+    logger.error("KEYWORDS ERROR (Google Ads keyword ideas)", err?.response?.data?.error?.message ?? err?.message);
+    return [];
   }
 }
 

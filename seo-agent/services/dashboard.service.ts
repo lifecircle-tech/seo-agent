@@ -1,3 +1,4 @@
+import { syncTargetKeywords, tagKeywords } from "../lead-gap/lead-gap.model.js";
 import { logger } from "../utils/logger.js";
 
 import {
@@ -113,6 +114,9 @@ export async function discoverNewKeywordsForSite(siteId: number) {
         })),
       );
       logger.info(`[city] Persisted ${rawKeywords.length} keywords to DB`);
+      // City / intent / intended page, as monthly discovery does
+      await syncTargetKeywords(site.site_id);
+      await tagKeywords(site.site_id);
     } catch (err) {
       logger.error(`[city] Failed to persist keywords:`, err);
     }

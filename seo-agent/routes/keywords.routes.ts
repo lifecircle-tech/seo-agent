@@ -114,7 +114,10 @@ export function keywordsRouter(io: SocketIOServer): Router {
     try {
       const { site_id } = req.body as { site_id: number };
 
-      discoverNewKeywordsForSite(site_id);
+      // Runs on after the reply; without the catch a failure is an unhandled rejection, which can stop the process.
+      discoverNewKeywordsForSite(site_id).catch((err) =>
+        logger.error(`[keywords] discovery failed for site ${site_id}:`, err?.message),
+      );
       res.json({ success: true, message: "Keyword discovery initiated" });
     } catch (err) {
       logger.error("[keywords] discover error:", err);

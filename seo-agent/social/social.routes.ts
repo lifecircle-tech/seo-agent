@@ -11,6 +11,7 @@
  *   POST  /posts/:id/skip                 { reason }
  *   POST  /run                            { week_of? } the Monday batch now
  */
+import { replyWithin, STILL_RUNNING } from "../services/reply-within.js";
 import { Router, Request, Response } from "express";
 import { AuthRequest, requireAuth } from "../../middleware/auth.middleware.js";
 import { logger } from "../utils/logger.js";
@@ -183,7 +184,8 @@ export function socialRouter(): Router {
   router.post("/run", async (req, res) => {
     try {
       const week = req.body?.week_of;
-      res.json({ success: true, data: await runWeek(isDay(week) ? week : undefined, userOf(req)) });
+      const r = await replyWithin("social", () => runWeek(isDay(week) ? week : undefined, userOf(req)));
+      res.json({ success: true, data: r.done ? r.result : { skipped_all: STILL_RUNNING } });
     } catch (err) {
       fail(res, "run", err);
     }

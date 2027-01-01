@@ -72,11 +72,11 @@ export async function discoverSiteKeywords(siteUrl: string, cities: any[]) {
   const discovered = total_suggestions
     .map((item: any) => ({
       keyword: item.keyword,
-      volume: item.avgSearchVolume,
-      difficulty: item.competitionIndex,
+      volume: item.avgSearchVolume ?? 0,
+      difficulty: item.competitionIndex ?? null,
       cpc: item?.avgCpcMicros / 1_000_000 || null,
       competition: 0,
-      competition_level: item.competition,
+      competition_level: item.competition ?? null,
       monthly_searches:
         item.monthlySearches?.map((search: any) => ({
           year: Number(search.year),

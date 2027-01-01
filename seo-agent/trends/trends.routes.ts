@@ -12,6 +12,7 @@
  *   GET   /calendar  POST /calendar  PATCH /calendar/:id     awareness days (edits logged)
  *   GET   /log                          last 100 watch-list / calendar edits
  */
+import { replyWithin, STILL_RUNNING } from "../services/reply-within.js";
 import { Router, Request, Response } from "express";
 import { AuthRequest, requireAuth } from "../../middleware/auth.middleware.js";
 import { logger } from "../utils/logger.js";
@@ -122,7 +123,8 @@ export function trendsRouter(): Router {
       const w = req.body?.week_of ? String(req.body.week_of) : R.weekOf();
       if (!R.isMonday(w)) return res.status(400).json({ success: false, error: "week_of must be a Monday (YYYY-MM-DD)." });
       if (w > R.weekOf()) return res.status(400).json({ success: false, error: "That week has not started yet." });
-      res.json({ success: true, data: await runWeek(w, userOf(req)) });
+      const r = await replyWithin(`trends:${w}`, () => runWeek(w, userOf(req)));
+      res.json({ success: true, data: r.done ? r.result : { week: w, skipped: STILL_RUNNING } });
     } catch (err) {
       fail(res, "run", err);
     }
