@@ -80,7 +80,8 @@ const job = (key: string, name: string, expr: string, fn: () => Promise<unknown>
     off: !CRON_ENABLED ? OFF_CRON : needs ? `${needs} is not on` : null,
   });
 
-job("wp_pages_meta", "Daily WP Pages Meta Checker", "0 8 * 1,4,7,10 1,3,5", () => dailyWPPagesTasks());
+// 07:15, not 08:00: on the 1st it ran together with Monthly Audit, and on 1 Jan 2027 WordPress lost its database then
+job("wp_pages_meta", "Daily WP Pages Meta Checker", "15 7 * 1,4,7,10 1,3,5", () => dailyWPPagesTasks());
 job("weekly_tasks", "Weekly Tasks", "30 8 * * 1", () => weeklyTasks());
 job("weekly_sitemaps_ads", "Weekly Sitemaps-Ads Tasks", "45 7 * * 1", () => weeklySitemapAdsTasks());
 job("weekly_backlinks", "Weekly Backlink Monitor Tasks", "0 10 * * 1", () => weeklyBacklinksMonitorTasks());

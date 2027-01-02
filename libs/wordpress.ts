@@ -34,20 +34,48 @@ export async function wpFetch(
   if (body) options.body = JSON.stringify(body);
   logger.info("============= WP Getting Page ***************");
   logger.info(url);
-  const res = await fetch(url, options);
-  
+  const host = new URL(url).host;
+  // Reads are safe to repeat; writes are never repeated (the first try may have gone through)
+  const waits = method.toUpperCase() === "GET" ? retryWaits : [];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await once(host, url, options);
+    } catch (err: any) {
+      if (attempt >= waits.length || !(err instanceof WpTemporaryError)) throw err;
+      logger.warn(`[wp] ${err.message.slice(0, 200)}; trying again in ${waits[attempt] / 1000}s`);
+      await new Promise((r) => setTimeout(r, waits[attempt]));
+    }
+  }
+}
+
+/** The site did not answer, or answered 5xx (e.g. WordPress could not reach its database). */
+class WpTemporaryError extends Error {}
+
+/** Waits between tries of a read. Tests shorten them. */
+let retryWaits = [2000, 8000, 20000];
+export function setRetryWaits(ms: number[]) {
+  retryWaits = ms;
+}
+
+async function once(host: string, url: string, options: RequestInit): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(url, options);
+  } catch (err: any) {
+    throw new WpTemporaryError(`WP ${host} not reachable: ${err?.cause?.message ?? err?.message}`);
+  }
+  const fail = (msg: string) => (res.status >= 500 ? new WpTemporaryError(msg) : new Error(msg));
   const contentType = res.headers.get("content-type") ?? "";
   if (!contentType.includes("application/json")) {
     const text = await res.text();
-    throw new Error(
-      `WP API returned non-JSON (${res.status} ${res.statusText}). ` +
+    throw fail(
+      `WP API (${host}) returned non-JSON (${res.status} ${res.statusText}). ` +
         `Content-Type: ${contentType}. Body starts with: ${text.slice(0, 200)}`,
     );
   }
-  const data = await res.json();
+  const data = (await res.json()) as any;
   if (!res.ok) {
-    const errMsg = data.message ?? res.statusText;
-    throw new Error(`WP API error ${res.status}: ${errMsg}`);
+    throw fail(`WP API error ${res.status} (${host}): ${String(data?.message ?? res.statusText).replace(/<[^>]+>/g, "")}`);
   }
   return data;
 }
