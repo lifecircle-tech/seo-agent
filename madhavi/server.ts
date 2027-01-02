@@ -2,7 +2,7 @@ import type { Express, Request, Response } from "express";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isCaregiverPhoneNumber } from "./services/lc-caregivers.service";
 import { agentTakesTurn } from "./services/agentTurn.rules";
-import { caseReply, openCases, postCaseNews } from "./services/cases.service";
+import { caseReply, openCases, postCaseNews, postRrrTickets } from "./services/cases.service";
 import { isLCMemberPhoneNumber } from "./services/lc-caremanager.service";
 import {
   startAgent as tenantAgent,
@@ -314,7 +314,7 @@ if (process.env.CRON_ENABLED !== "false") {
 
 // Every 5 minutes: what happened on a ticket (told, solved, late, please call) goes into its Slack thread.
 if (process.env.CRON_ENABLED !== "false") {
-  cron.schedule("*/5 * * * *", () => postCaseNews().then(() => undefined).catch((err) => { logger.error("Ticket news failed:", err); }), {
+  cron.schedule("*/5 * * * *", () => postRrrTickets().catch((err) => { logger.error("RRR tickets to Slack failed:", err); }).then(() => postCaseNews()).then(() => undefined).catch((err) => { logger.error("Ticket news failed:", err); }), {
     timezone: "Asia/Kolkata", name: "Ticket news to Slack", noOverlap: true,
   });
 }

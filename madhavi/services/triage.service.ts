@@ -11,11 +11,12 @@
 //                         BOOKING_AGENT=on also switches on booking. Off: those go to the team as before.
 import { logger } from "../utils/logger";
 import { postToSlackChannel } from "../../MCPs/services/slack.service";
-import { caseReply, linkCaseThread } from "./cases.service";
+import { caseReply, caseSaid, linkCaseThread } from "./cases.service";
+import { rrrChannelId } from "../config/slack-channels";
 import { insertAgentRun, updateAgentRunCompleted } from "../models/lc-agent-audit.model";
 import { insertTriageItem, updateTriageItem, setTriageTicket, lastAckAt, lastMadhaviAt, getTopicConfig } from "../models/triage.model";
 import {
-  isClosingMessage, isTemplateButtonTap, decideRoute, shouldAck, ackCooldownApplies, safeHandoffReply, shouldDecline, ackText, slaDueAt, sendIsOn, handoffPurpose, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
+  isClosingMessage, isTemplateButtonTap, decideRoute, shouldAck, ackCooldownApplies, safeHandoffReply, shouldDecline, ackText, slaDueAt, sendIsOn, handoffPurpose, PRIORITY_LINE, priorityOf, CHANNEL_LABEL, CHAT_SUPPORT_OWNER,
   answerFacts, caseSlackLine, dueLine, shouldOpenCaregiverTicket, type CaseTicket, ticketKind, shouldRaiseTicket, ticketSlackLine, lookupAudience, activeNotice, activeNotices, withNotice,
   waitingSince, shouldNudge, nudgeText, waitedFor, NUDGE_SLA_MINUTES, leadOwnerApplies, advisorOwnerName, leadNoteText,
   type TriageChannel, type SenderType, type Classification, type RouteDecision, type LeadOwner,
@@ -103,14 +104,16 @@ const aiFailure = (err: any): string => {
 
 async function notifyTeam(
   p: TriageInbound, who: Who, c: Classification & { summary?: string }, d: RouteDecision, ownerName: string | null,
-  ticketLine: string | null = null, extra: { advisor?: boolean; nudgeLine?: string | null; notice?: string | null; cmLine?: string | null; ticketId?: number | null } = {},
+  ticketLine: string | null = null, extra: { advisor?: boolean; nudgeLine?: string | null; notice?: string | null; cmLine?: string | null; ticket?: CaseTicket | null; said?: string | null } = {},
 ) {
   const icon = d.urgent ? ":rotating_light:" : extra.nudgeLine ? ":warning:" : ":speech_balloon:";
   const where = CHANNEL_LABEL[p.channel];
   const text = [
     `${icon} *${d.urgent ? "URGENT — " : extra.nudgeLine ? "STILL WAITING — " : ""}${c.topic.replace(/_/g, " ")}* (${c.severity}) · ${where} #${p.conversation_ref}`,
+    PRIORITY_LINE[priorityOf({ urgent: d.urgent, severity: c.severity, waiting: !!extra.nudgeLine })],
     `*From:* ${who.name || p.profile_name || "unknown"} (${who.type})${ownerLine(ownerName, extra.advisor)}`,
     `*Message:* ${String(p.text || `[${p.media_type || "media"}]`).slice(0, 600)}`,
+    extra.said ? `*Madhavi told them:* ${extra.said.slice(0, 600)}` : "*Madhavi told them:* nothing new for this message",
     c.summary ? `*Summary:* ${c.summary}` : null,
     extra.cmLine ?? null,
     extra.nudgeLine ?? null,
@@ -118,9 +121,11 @@ async function notifyTeam(
     ticketLine,
     `_Madhavi did not answer: ${d.reason}._${dryRun() ? " (dry run)" : ""}`,
   ].filter(Boolean).join("\n");
-  const r = await postToSlackChannel(handoffPurpose(c.topic, d.urgent), text, "posted");
+  // A replacement goes to the RRR team's own channel, where they answer in the thread. Emergencies stay in the urgent one.
+  const rrr = !d.urgent && extra.ticket?.owner_queue === "rrr" ? rrrChannelId(extra.ticket.slack_group) : null;
+  const r = await postToSlackChannel(handoffPurpose(c.topic, d.urgent), text, "posted", rrr);
   // An answer typed in this thread is an answer to the ticket (slack-bridge.ts).
-  if (r.status === "ok" && extra.ticketId && !dryRun()) await linkCaseThread(extra.ticketId, r.channel_id, r.thread_ts);
+  if (r.status === "ok" && extra.ticket && !dryRun()) await linkCaseThread(extra.ticket.ticket_id, r.channel_id, r.thread_ts);
   if (r.status !== "ok") logger.error(`[triage] slack post failed item for ${p.channel}#${p.conversation_ref}`);
 }
 
@@ -440,7 +445,7 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
       const result = await openCaregiverTicket({
         channel: p.channel, conversation_ref: p.conversation_ref, hp_unique_id: who.hpUniqueId as number, topic: c.topic,
         service_request: c.service_request ?? null, summary: String(c.summary || "").slice(0, 240),
-        message: String(p.text || "").slice(0, 4000), reason: reason.slice(0, 500), details: c.details ?? {},
+        message: String(p.text || "").slice(0, 4000), reason: reason.slice(0, 500), details: c.details ?? {}, severity: c.severity,
       });
       if (result?.ticket) {
         caseTicket = result.ticket;
@@ -544,7 +549,7 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
         if (t.ticket) {
           await setTriageTicket(itemId, t.ticket.id);
           caseTicket = await linkTicketToChat({
-            ticket_id: t.ticket.id, channel: p.channel, conversation_ref: p.conversation_ref, topic: c.topic, message: p.text || "",
+            ticket_id: t.ticket.id, channel: p.channel, conversation_ref: p.conversation_ref, topic: c.topic, message: p.text || "", severity: c.severity,
           });
         }
         else logger.error(`[triage] support ticket not raised for ${p.channel}#${p.conversation_ref}: ${t.error}`);
@@ -612,8 +617,11 @@ async function runTriageMessage(p: TriageInbound, typing: boolean): Promise<void
         conversationRef: p.conversation_ref, topic: c.topic, severity: c.severity,
         message: String(p.text || `[${p.media_type || "media"}]`), summary: c.summary, madhaviSaid: sentText, owner: advisor, answered: false,
       })) : false;
-      if (!toAdvisor || d.urgent) await notifyTeam(p, who, c, d, ownerName, ticketLine, { advisor: !!advisor, nudgeLine, notice: sentText ? notice : null, cmLine, ticketId: (caseTicket as CaseTicket | null)?.ticket_id ?? null });
+      if (!toAdvisor || d.urgent) await notifyTeam(p, who, c, d, ownerName, ticketLine, { advisor: !!advisor, nudgeLine, notice: sentText ? notice : null, cmLine, ticket: caseTicket as CaseTicket | null, said: sentText });
     }
+    // The ticket's owner sees what she told them, and that they are still waiting.
+    const followed = caseTicket as CaseTicket | null;
+    if (followed && !dryRun() && (sentText || nudgeLine)) await caseSaid(followed.ticket_id, sentText, !!nudgeLine);
     await updateTriageItem(itemId, {
       status: dryRun() ? "dry_run" : "handed_off", owner_name: ownerName, owner_emp_id: advisor ? advisor.det_id : null,
       sla_due_at: slaDueAt(now, sla, d.urgent), acked_at: ackedAt,

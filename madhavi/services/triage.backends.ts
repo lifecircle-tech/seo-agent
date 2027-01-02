@@ -216,7 +216,7 @@ export async function lookupRecords(
  */
 export async function openCaregiverTicket(body: {
   channel: string; conversation_ref: string; hp_unique_id: number; topic: string; service_request?: string | null;
-  summary: string; message: string; reason?: string | null; details?: unknown;
+  summary: string; message: string; reason?: string | null; details?: unknown; severity?: string;
 }): Promise<{ ticket?: CaseTicket; existing?: boolean; skipped?: string } | null> {
   const r = await hp("/internal/chat-triage/tickets/caregiver", "POST", body);
   return r.ok ? r.data : null;
@@ -224,7 +224,7 @@ export async function openCaregiverTicket(body: {
 
 /** Join a ticket to its chat: owner and due date. Without conversation_ref, the person's WhatsApp chat is found by hp-backend. */
 export async function linkTicketToChat(body: {
-  ticket_id: number; channel: string; conversation_ref?: string; topic?: string; message?: string;
+  ticket_id: number; channel: string; conversation_ref?: string; topic?: string; message?: string; severity?: string;
 }): Promise<CaseTicket | null> {
   const r = await hp("/internal/chat-triage/tickets/link", "POST", body);
   return r.ok ? (r.data?.ticket ?? null) : null;

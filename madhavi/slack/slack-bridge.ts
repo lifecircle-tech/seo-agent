@@ -8,9 +8,11 @@ import { runSlackChannelAgent } from "../orchestrators/lc-slack-agent";
 import { getCMChatByHpUniqueId } from "../services/lc-cm-conversation.service";
 import {
   getThreadAgentKey,
+  isPersonThread,
   saveSlackThreadReply,
+  updateSlackReplyRelayed,
 } from "../services/lc-slack-conversation.service";
-import { finishDraft, slackAnswer } from "../services/cases.service";
+import { answerTicketNow, finishDraft, slackAnswer } from "../services/cases.service";
 import { draftBlocks, isThreadAnswer, plainSlack } from "../services/cases.rules";
 
 /**
@@ -202,7 +204,18 @@ export async function startSlackBridge(onReply: SlackReplyHandler) {
 
     // Agent channels: run the channel's agent directly, no record needed
     const agent_channel = getSlackAgentChannel(channel);
-    if (agent_channel) {
+    // Not in a thread about one person or a ticket: the same channel may hold her reports, and an answer there
+    // is for that person, not a request to the channel's agent.
+    let answers_a_person = false;
+    if (agent_channel && thread_ts && thread_ts !== ts) {
+      try {
+        answers_a_person = await isPersonThread(channel, thread_ts);
+        if (!answers_a_person && (await offerTicketAnswer(client, { channel, thread_ts, user, text }))) return;
+      } catch (err) {
+        logger.error("[slack-bridge] could not read whose thread this is", err);
+      }
+    }
+    if (agent_channel && !answers_a_person) {
       await handleAgentChannelMention(client, agent_channel, {
         channel,
         ts,
@@ -246,6 +259,16 @@ export async function startSlackBridge(onReply: SlackReplyHandler) {
         return;
       }
 
+      // The thread belongs to a ticket: answered through it, so the ticket is up to date too.
+      const line = await answerTicketNow({
+        channel, ts: thread_ts, text: plainSlack(event.text ?? ""), by: (await getUserName(client, user)) ?? "Slack",
+      });
+      if (line) {
+        await updateSlackReplyRelayed(conversation.id, ts);
+        await client.chat.postMessage({ channel, thread_ts, text: line });
+        return;
+      }
+
       // The caregiver's WhatsApp chat. The thread's own chat_id is not used:
       // threads opened before the move to WhatsApp hold a Timelines id.
       const chat_id = (await getCMChatByHpUniqueId(conversation.hp_unique_id))
@@ -285,7 +308,6 @@ export async function startSlackBridge(onReply: SlackReplyHandler) {
   app.event("message", async ({ event, body, client, context }) => {
     const e = event as any;
     if (!isThreadAnswer(e, context.botUserId) || context.retryNum || isDuplicateEvent(body.event_id)) return;
-    if (getSlackAgentChannel(e.channel)) return;
     try {
       await offerTicketAnswer(client, { channel: e.channel, thread_ts: e.thread_ts, user: e.user, text: String(e.text) });
     } catch (err) {

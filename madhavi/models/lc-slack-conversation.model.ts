@@ -172,6 +172,15 @@ async function updateSlackRepliesRelayed(ids: number[]) {
   );
 }
 
+/** This reply reached the user another way (through its ticket): no agent passes it on again. */
+async function updateSlackReplyRelayed(slack_conversation_id: number, message_ts: string) {
+  await madhavi_pool.query<ResultSetHeader>(
+    `UPDATE life_digital_slack_reply SET relay_status = 'relayed', relayed_at = CURRENT_TIMESTAMP
+      WHERE slack_conversation_id = ? AND message_ts = ? AND relay_status = 'pending';`,
+    [slack_conversation_id, message_ts],
+  );
+}
+
 async function updateSlackConversationStatus(
   id: number,
   status: SlackConversationStatus,
@@ -218,6 +227,7 @@ export {
   insertSlackReply,
   getSlackRepliesByConversationIds,
   updateSlackRepliesRelayed,
+  updateSlackReplyRelayed,
   updateSlackConversationStatus,
   getActiveEscalations,
 };

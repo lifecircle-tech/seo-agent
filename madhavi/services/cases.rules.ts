@@ -1,4 +1,5 @@
 // Tickets with an owner (hp-backend app/cg-cases), Madhavi's side: what goes into her prompt and into Slack. Pure.
+import { PRIORITY_LINE, type Priority } from "./triage.rules";
 
 export interface OpenCase {
   ticket_id: number;
@@ -12,6 +13,11 @@ export interface OpenCase {
   result_told: string | null;
 }
 export interface CaseNews { id: number; ticket_id: number; event: string; detail: string | null; by_name: string; channel: string; ts: string }
+/** A ticket of the RRR team with no Slack thread yet (hp-backend /internal/cg-cases/rrr-new). */
+export interface RrrTicket {
+  ticket_id: number; about: string; title: string; message: string; name: string | null; who: "caregiver" | "client"; reply_by: string | null;
+  said: string | null; priority: Priority; slack_group: "a" | "b" | null;
+}
 export interface CaseDraft { id: number; message: string; english: string | null; name: string; sending_on: boolean }
 
 const DAY = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short" });
@@ -49,6 +55,18 @@ export function draftBlocks(d: CaseDraft): { text: string; blocks: any[] } {
   ] });
   return { text, blocks };
 }
+
+/** The post that opens the RRR team's thread about a ticket. */
+export const rrrText = (t: RrrTicket): string => [
+  `:arrows_counterclockwise: *${esc(t.about)}* · Ticket #${t.ticket_id}`,
+  PRIORITY_LINE[t.priority],
+  `*From:* ${esc(t.name || "unknown")} (${t.who})`,
+  `*About:* ${esc(t.title)}`,
+  t.message && t.message !== t.title ? `*Message:* ${esc(t.message)}` : null,
+  `*Madhavi told them:* ${t.said ? esc(t.said).slice(0, 600) : "nothing yet"}`,
+  dayOf(t.reply_by) ? `*Reply by:* ${dayOf(t.reply_by)}` : null,
+  "_Reply in this thread with the answer. You see the message first, then choose Send or Internal only._",
+].filter(Boolean).join("\n");
 
 const NEWS: Record<string, (n: CaseNews) => string> = {
   told: (n) => `:outbox_tray: *They were told:*\n${quoteShort(n.detail)}`,

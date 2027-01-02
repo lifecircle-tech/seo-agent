@@ -1,5 +1,6 @@
 import { getStaffReplies } from "../services/triage.backends";
-import { linkCaseThread, openCases } from "../services/cases.service";
+import { caseSaid, linkCaseThread, openCases } from "../services/cases.service";
+import { rrrChannelsSet } from "../config/slack-channels";
 import { casesPrompt, isVaguePromise } from "../services/cases.rules";
 import { withStaffReplies } from "../services/staffReplies.rules";
 import "dotenv/config";
@@ -421,9 +422,13 @@ async function runLoop({
   let recruitment_status_changed = false;
   const posted_threads = new Set<string>();
   // The ticket raised and the report posted in this run belong together: an answer in that thread is the ticket's.
-  const run_case: { ticket_id?: number; channel?: string; ts?: string } = {};
+  // Not for the RRR team: their ticket gets a thread of its own in their channel (postRrrTickets).
+  const run_case: { ticket_id?: number; rrr?: boolean; said?: string; channel?: string; ts?: string } = {};
+  const noteSaid = async () => {
+    if (run_case.ticket_id && run_case.said) { await caseSaid(run_case.ticket_id, run_case.said); run_case.said = undefined; }
+  };
   const joinCaseThread = async () => {
-    if (run_case.ticket_id && run_case.ts) await linkCaseThread(run_case.ticket_id, run_case.channel, run_case.ts);
+    if (run_case.ticket_id && run_case.ts && !(run_case.rrr && rrrChannelsSet())) await linkCaseThread(run_case.ticket_id, run_case.channel, run_case.ts);
   };
   let vague_promise_returned = false;
   const auditAction = (action: AuditedAction & { output: string }) => {
@@ -610,6 +615,9 @@ async function runLoop({
             // replies: they stay pending until a free-form message.
             if (toolCall.name === "send_whatsapp_message") {
               markSlackRepliesRelayed(slack_context.pending_reply_ids);
+              // The ticket's owner sees what she told them
+              run_case.said = String((toolCall.input as Record<string, unknown>)["message"] ?? "");
+              await noteSaid();
             }
 
             // Saved so the caregiver's reply is recognised. chat_id is the
@@ -626,7 +634,12 @@ async function runLoop({
 
         if (toolCall.name === "create_support_ticket" && !result.isError) {
           const made = (toolOutputText.match(/"ticket_id"\s*:\s*"?(\d+)/) ?? [])[1];
-          if (made) { run_case.ticket_id = Number(made); await joinCaseThread(); }
+          if (made) {
+            run_case.ticket_id = Number(made);
+            run_case.rrr = /"owner"\s*:\s*"rrr"/.test(toolOutputText);
+            await joinCaseThread();
+            await noteSaid();
+          }
         }
 
         // Link the Slack thread the agent just opened to this caregiver, so

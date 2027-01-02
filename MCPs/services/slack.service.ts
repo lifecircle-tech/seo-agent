@@ -79,8 +79,19 @@ async function postToSlackChannel(
   purpose: SlackChannelPurpose,
   text: string,
   success_message: string,
+  // Another channel for this post (the RRR team's). If it does not take it, the purpose's own channel gets it.
+  channel_id: string | null = null,
 ): Promise<SlackPostResult> {
   const channel = getSlackChannel(purpose);
+
+  if (channel_id && process.env.SLACK_BOT_TOKEN_MADHAVI) {
+    try {
+      const data = await callSlackApi("chat.postMessage", { body: { channel: channel_id, text } });
+      return { status: "ok", message: success_message, purpose, channel_id: data.channel, thread_ts: data.ts };
+    } catch (err: any) {
+      logger.error(`[postToSlackChannel] ${channel_id} did not take it, using the ${purpose} channel: ${err.message}`);
+    }
+  }
 
   if (channel?.channel_id && process.env.SLACK_BOT_TOKEN_MADHAVI) {
     try {

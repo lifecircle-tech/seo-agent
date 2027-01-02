@@ -77,6 +77,16 @@ function channels(): Record<SlackChannelPurpose, SlackChannelConfig> {
   };
 }
 
+// The RRR team (replacements) works in two channels, split by city like their ticket posts from the app
+// (hp-backend app/cg-cases/rules.js slackGroup). Not set, or a city without a group: null = the usual channel.
+// The bot must be a member of both.
+export type RrrGroup = "a" | "b" | null | undefined;
+export function rrrChannelId(group: RrrGroup): string | null {
+  const id = group === "a" ? process.env.MADHAVI_RRR_CHANNEL_ID_A : group === "b" ? process.env.MADHAVI_RRR_CHANNEL_ID_B : null;
+  return id?.trim() || null;
+}
+export const rrrChannelsSet = () => !!(rrrChannelId("a") || rrrChannelId("b"));
+
 // MCP tool name -> channel purpose it posts to.
 export const SLACK_TOOL_PURPOSE: Record<string, SlackChannelPurpose> = {
   report_to_slack: "report",
