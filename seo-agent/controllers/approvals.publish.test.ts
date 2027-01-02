@@ -128,3 +128,16 @@ test("missing title or description fails instead of showing approved", async () 
   assert.equal(out?.status, "publish_failed");
   assert.match(String(out?.remark), /missing/);
 });
+
+test("approval times go out as IST, not UTC", async () => {
+  // NOW() = 12:42 IST in the table; the "Z" pool hands it over as 12:42 UTC
+  const fromDb = new Date("2027-01-02T12:42:10.123Z");
+  rows.set("ist-1", { id: "ist-1", original_content: "{}", updated_content: "{}", status: "deferred", created_at: fromDb, actioned_at: fromDb });
+  const a = await C.getApprovalById("ist-1");
+  assert.equal(a?.created_at, "2027-01-02T12:42:10.123+05:30");
+  assert.equal(a?.actioned_at, "2027-01-02T12:42:10.123+05:30");
+  assert.equal(new Date(a!.created_at).toISOString(), "2027-01-02T07:12:10.123Z");
+
+  rows.set("ist-2", { id: "ist-2", original_content: "{}", updated_content: "{}", status: "pending", created_at: fromDb, actioned_at: null });
+  assert.equal((await C.getApprovalById("ist-2"))?.actioned_at, null);
+});

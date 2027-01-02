@@ -18,6 +18,12 @@ import { isUrlRedirected } from "../../libs/functions.js";
 import { recordChange } from "../services/change-impact.service.js";
 import { GBP_TYPES, publishGbp } from "../gbp/gbp.publish.js";
 
+/**
+ * created_at / actioned_at are written with NOW(), which is IST on our database, but the pool reads them
+ * as if they were UTC (timezone "Z"). Say IST, or the browser shows them 5:30 hours ahead.
+ */
+export const istIso = (v: unknown): string => (v instanceof Date ? v.toISOString().replace("Z", "+05:30") : String(v));
+
 // ── Row serialiser ────────────────────────────────────────────────────
 function toJSON(row: Approval): ApprovalJSON {
   return {
@@ -32,15 +38,8 @@ function toJSON(row: Approval): ApprovalJSON {
         : (JSON.parse(row.updated_content) as Record<string, unknown>),
     reason: row.reason ?? null,
     update_page: Boolean(row.update_page),
-    created_at:
-      row.created_at instanceof Date
-        ? row.created_at.toISOString()
-        : String(row.created_at),
-    actioned_at: row.actioned_at
-      ? row.actioned_at instanceof Date
-        ? row.actioned_at.toISOString()
-        : String(row.actioned_at)
-      : null,
+    created_at: istIso(row.created_at),
+    actioned_at: row.actioned_at ? istIso(row.actioned_at) : null,
   };
 }
 
