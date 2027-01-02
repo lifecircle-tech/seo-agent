@@ -36,6 +36,7 @@ async function search(term: string, city: string, spend: Spend) {
   await spend.record("community", TR.usdToInr(parsed.cost, spend.rate));
   const problem = TR.taskProblem(json);
   if (problem) throw new Error(`DataForSEO: ${problem}`);
+  if (!parsed.results.length) logger.warn(`[community search] nothing for "${term}" in ${city}: ${TR.serpSummary(json)}`);
   return parsed.results;
 }
 
