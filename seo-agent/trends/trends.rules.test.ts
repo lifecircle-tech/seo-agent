@@ -57,7 +57,7 @@ test("parseRss keeps title, link and date only; drops items without a link", () 
 test("parseTrends / parseSerp read DataForSEO shapes", () => {
   const t = R.parseTrends({ tasks: [{ cost: 0.01, status_code: 20000, result: [{ items: [{ type: "google_trends_queries_list", data: { rising: [{ query: "home nurse near me", value: 250 }], top: [] } }] }] }] });
   assert.deepEqual(t, { rising: [{ query: "home nurse near me", value: 250 }], top: [], cost: 0.01 });
-  assert.equal(R.taskStatus({ tasks: [{ status_code: 40501 }] }), 40501);
+  assert.equal(R.taskProblem({ tasks: [{ status_code: 40501, status_message: "Invalid Field" }] }), "40501 Invalid Field");
   const s = R.parseSerp({ tasks: [{ cost: 0.002, result: [{ items: [{ type: "organic", url: "https://www.quora.com/q", title: "How to find a nurse in Pune?", description: "..." }, { type: "people_also_ask" }] }] }] });
   assert.equal(s.results.length, 1);
   assert.equal(s.cost, 0.002);
@@ -96,12 +96,11 @@ test("risingToOffer keeps care queries, deduped, highest rise first", () => {
   assert.deepEqual(out.map((r) => r.query), ["dementia day care", "Home nursing Pune"]);
 });
 
-test("Budget stops before a call that would cross the cap; Claude cost in Rs", () => {
+test("Budget stops before a call that would cross the cap", () => {
   const b = new R.Budget(5990, 6000);
   b.ensure(5);
   b.add(5);
   assert.throws(() => b.ensure(6), R.CapReached);
-  assert.equal(R.claudeInr({ input_tokens: 1_000_000, output_tokens: 0 }), 255);
   assert.equal(R.slug("Dementia care at home — Pune!"), "dementia-care-at-home-pune");
   assert.ok(R.withUtm("https://x.in/", "quora", "pune").includes("utm_source=quora"));
 });

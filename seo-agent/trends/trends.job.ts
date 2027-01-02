@@ -14,6 +14,7 @@
 import { buildGaps } from "../lead-gap/lead-gap.rules.js";
 import { leadGaps, openCities } from "../lead-gap/lead-gap.model.js";
 import { istNow } from "../gbp/gbp.rules.js";
+import { logger } from "../utils/logger.js";
 import * as R from "./trends.rules.js";
 import * as M from "./trends.model.js";
 import * as S from "./trends.sources.js";
@@ -62,7 +63,7 @@ export async function runWeek(weekArg?: string, by = "job") {
     if (!(await M.installed())) return { ...out, skipped: "tables not created (migrations/007_trend_watch.sql)" };
     if (!(await M.startRun(week, istNow(), by))) return { ...out, skipped: "a run for this week is already going" };
   } catch (err: any) {
-    console.error("[trends runWeek] start", err?.message);
+    logger.error("[trends runWeek] start", err?.message);
     return { ...out, errors: 1 };
   }
 
@@ -93,7 +94,7 @@ export async function runWeek(weekArg?: string, by = "job") {
         }
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[trends news] ${t.term}:`, err?.message);
+        logger.error(`[trends news] ${t.term}:`, err?.message);
       }
     }
     try {
@@ -115,10 +116,11 @@ export async function runWeek(weekArg?: string, by = "job") {
     const trendTerms = active.filter((t) => t.lang === "en" && Number(t.use_trends)).map((t) => t.term);
     const communityTerms = active.filter((t) => t.lang === "en" && Number(t.use_community)).map((t) => t.term).slice(0, COMMUNITY_TERMS);
     const override = locationOverride();
+    const trendCache: Parameters<typeof S.trendsFor>[3] = new Map();
     for (const g of groups) {
       if (out.cap_reached) break;
       try {
-        const t = await S.trendsFor(R.locationFor(g.key, override), trendTerms, spend);
+        const t = await S.trendsFor(R.locationFor(g.key, override), trendTerms, spend, trendCache);
         scopes.set(g.key, t.scope);
         rising.set(g.key, R.risingToOffer(t.rising));
         for (const r of t.rising) {
@@ -128,7 +130,7 @@ export async function runWeek(weekArg?: string, by = "job") {
       } catch (err: any) {
         if (!capHit(err)) {
           out.errors += 1;
-          console.error(`[trends google] ${g.key}:`, err?.message);
+          logger.error(`[trends google] ${g.key}:`, err?.message);
         }
       }
       for (const term of communityTerms) {
@@ -141,7 +143,7 @@ export async function runWeek(weekArg?: string, by = "job") {
         } catch (err: any) {
           if (!capHit(err)) {
             out.errors += 1;
-            console.error(`[trends community] ${g.key} ${term}:`, err?.message);
+            logger.error(`[trends community] ${g.key} ${term}:`, err?.message);
           }
         }
       }
@@ -173,18 +175,18 @@ export async function runWeek(weekArg?: string, by = "job") {
       } catch (err: any) {
         if (capHit(err)) break;
         out.errors += 1;
-        console.error(`[trends brief] ${g.key}:`, err?.message);
+        logger.error(`[trends brief] ${g.key}:`, err?.message);
       }
     }
   } catch (err: any) {
     if (!capHit(err)) {
       out.errors += 1;
-      console.error("[trends runWeek]", err?.message);
+      logger.error("[trends runWeek]", err?.message);
     }
   }
   out.spent_inr = Math.round((spend?.budget.spent ?? 0) * 100) / 100;
   const status = out.cap_reached ? "cap_reached" : out.briefs === 0 ? "failed" : out.errors ? "partial" : "done";
-  await M.finishRun(week, status, out, istNow()).catch((err) => console.error("[trends finish]", err?.message));
+  await M.finishRun(week, status, out, istNow()).catch((err) => logger.error("[trends finish]", err?.message));
   console.log(`[trends runWeek] ${JSON.stringify(out)}`);
   return out;
 }

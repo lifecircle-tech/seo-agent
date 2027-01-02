@@ -7,6 +7,7 @@
 import { assertBudget } from "../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { recordAiUsage } from "../../ai-usage.js";
+import { replyText, shortCall } from "../services/short-call.js";
 
 const MODEL = process.env.GBP_DRAFT_MODEL || "claude-haiku-5-5";
 
@@ -16,13 +17,9 @@ const ai = () => (client ??= new Anthropic({ apiKey: process.env.ANTHROPIC_API_K
 async function complete(action: string, prompt: string, maxTokens: number): Promise<string> {
   await assertBudget("claude");
   const startedAt = Date.now();
-  const response = await ai().messages.create({ model: MODEL, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] });
+  const response = await ai().messages.create({ model: MODEL, ...shortCall(MODEL, maxTokens), messages: [{ role: "user", content: prompt }] });
   void recordAiUsage({ feature: "seo", action, response, startedAt });
-  return response.content
-    .filter((b) => b.type === "text")
-    .map((b) => (b as { text: string }).text)
-    .join("")
-    .trim();
+  return replyText(response);
 }
 
 const RULES = `Rules:

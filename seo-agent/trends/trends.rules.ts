@@ -219,8 +219,21 @@ export function parseTrends(json: any): { rising: Array<{ query: string; value: 
       .filter((x) => x.query);
   return { rising: pick(list.rising), top: pick(list.top), cost: Number(task?.cost ?? json?.cost) || 0 };
 }
-/** status_code of the first task (40501 etc. = bad location → caller falls back). */
-export const taskStatus = (json: any): number => Number(json?.tasks?.[0]?.status_code) || 0;
+
+/** Why DataForSEO refused the task ("40501 Invalid Field: ..."), or null when it answered. 40102 = nothing found. */
+export function taskProblem(json: any): string | null {
+  const task = json?.tasks?.[0];
+  const code = Number(task?.status_code ?? json?.status_code) || 0;
+  if (code === 20000 || code === 40102) return null;
+  return `${code || "no status"} ${String(task?.status_message ?? json?.status_message ?? "").slice(0, 200)}`.trim();
+}
+/** What a search answer held, for the log: status and how many items of each type. */
+export function serpSummary(json: any): string {
+  const task = json?.tasks?.[0];
+  const counts: Record<string, number> = {};
+  for (const i of task?.result?.[0]?.items ?? []) counts[String(i?.type)] = (counts[String(i?.type)] ?? 0) + 1;
+  return `${task?.status_code ?? "no status"} ${task?.status_message ?? ""}, items ${JSON.stringify(counts)}`;
+}
 
 /** Organic results from a DataForSEO SERP response (community search). */
 export function parseSerp(json: any): { results: Array<{ title: string; url: string; snippet: string; published: string | null }>; cost: number } {
@@ -321,12 +334,6 @@ export class Budget {
   }
 }
 export const usdToInr = (usd: number, rate = 85) => Math.round(usd * rate * 100) / 100;
-/** Claude cost in Rs from usage (default Sonnet-class rates per million tokens). */
-export function claudeInr(usage: { input_tokens?: number; output_tokens?: number } | undefined, inUsd = 3, outUsd = 15, rate = 85): number {
-  const i = Number(usage?.input_tokens) || 0;
-  const o = Number(usage?.output_tokens) || 0;
-  return usdToInr((i * inUsd + o * outUsd) / 1e6, rate);
-}
 
 export function slug(s: string): string {
   return s

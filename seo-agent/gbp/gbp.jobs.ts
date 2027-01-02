@@ -17,6 +17,7 @@ import { RowDataPacket } from "mysql2/promise";
 import { pool } from "../../db.js";
 import { createApproval } from "../controllers/approvals.controller.js";
 import { isPhoneOptedOut } from "../../madhavi/models/lc-opt-out.model.js";
+import { logger } from "../utils/logger.js";
 import * as R from "./gbp.rules.js";
 import * as model from "./gbp.model.js";
 import * as google from "./gbp.google.js";
@@ -64,10 +65,11 @@ async function queue(type: string, title: string, original: Record<string, unkno
 // ── Profiles + health ────────────────────────────────────────────────
 
 export async function syncProfiles() {
-  const out = { profiles: 0, flagged: 0, name_proposals: 0, errors: 0 };
+  const out: { profiles: number; flagged: number; name_proposals: number; errors: number; error?: string } = { profiles: 0, flagged: 0, name_proposals: 0, errors: 0 };
   try {
     const now = R.istNow();
     const [locs, words, callNo] = await Promise.all([google.listAllLocations(), model.cityWords(), model.siteCallNumber()]);
+    if (!locs.length) throw new Error("The Google login works but it sees no Business Profiles. Check that this Google account manages them.");
     for (const l of locs) {
       try {
         await model.upsertLocation(l, now);
@@ -89,12 +91,13 @@ export async function syncProfiles() {
         }
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[gbp syncProfiles] ${l.location_name}:`, err?.message);
+        logger.error(`[gbp syncProfiles] ${l.location_name}:`, err?.message);
       }
     }
   } catch (err: any) {
     out.errors += 1;
-    console.error("[gbp syncProfiles]", err?.message);
+    out.error = String(err?.message ?? err).slice(0, 300);
+    logger.error("[gbp syncProfiles]", out.error);
   }
   log("syncProfiles", out);
   return out;
@@ -117,12 +120,12 @@ export async function syncInsights(days = 5) {
         out.rows += rows.length;
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[gbp syncInsights] ${l.location_name}:`, err?.message);
+        logger.error(`[gbp syncInsights] ${l.location_name}:`, err?.message);
       }
     }
   } catch (err: any) {
     out.errors += 1;
-    console.error("[gbp syncInsights]", err?.message);
+    logger.error("[gbp syncInsights]", err?.message);
   }
   log("syncInsights", out);
   return out;
@@ -158,7 +161,7 @@ export async function syncReviews() {
         out.profiles += 1;
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[gbp syncReviews] ${l.location_name}:`, err?.message);
+        logger.error(`[gbp syncReviews] ${l.location_name}:`, err?.message);
       }
     }
 
@@ -183,7 +186,7 @@ export async function syncReviews() {
         out.drafted += 1;
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[gbp draftReply] ${r.review_name}:`, err?.message);
+        logger.error(`[gbp draftReply] ${r.review_name}:`, err?.message);
       }
     }
 
@@ -207,7 +210,7 @@ export async function syncReviews() {
     }
   } catch (err: any) {
     out.errors += 1;
-    console.error("[gbp syncReviews]", err?.message);
+    logger.error("[gbp syncReviews]", err?.message);
   }
   log("syncReviews", out);
   return out;
@@ -261,13 +264,13 @@ export async function draftWeeklyPosts(weekStart = R.istDay()) {
           out.drafted += 1;
         } catch (err: any) {
           out.errors += 1;
-          console.error(`[gbp draftPost] ${locationName}:`, err?.message);
+          logger.error(`[gbp draftPost] ${locationName}:`, err?.message);
         }
       }
     }
   } catch (err: any) {
     out.errors += 1;
-    console.error("[gbp draftWeeklyPosts]", err?.message);
+    logger.error("[gbp draftWeeklyPosts]", err?.message);
   }
   log("draftWeeklyPosts", out);
   return out;
@@ -357,7 +360,7 @@ export async function runReviewAsks(nowArg?: string) {
         if (ok) out.sent += 1; else out.failed += 1;
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[gbp runReviewAsks] ${c.source_key}:`, err?.message);
+        logger.error(`[gbp runReviewAsks] ${c.source_key}:`, err?.message);
       }
     }
 
@@ -380,12 +383,12 @@ export async function runReviewAsks(nowArg?: string) {
         out.reminders += 1;
       } catch (err: any) {
         out.errors += 1;
-        console.error(`[gbp reminder] ${a.id}:`, err?.message);
+        logger.error(`[gbp reminder] ${a.id}:`, err?.message);
       }
     }
   } catch (err: any) {
     out.errors += 1;
-    console.error("[gbp runReviewAsks]", err?.message);
+    logger.error("[gbp runReviewAsks]", err?.message);
   }
   log("runReviewAsks", out);
   return out;

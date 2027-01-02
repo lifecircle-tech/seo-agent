@@ -10,6 +10,7 @@ import { insightPackFor } from "../lead-gap/insights.js";
 import * as TR from "../trends/trends.rules.js";
 import * as TM from "../trends/trends.model.js";
 import { cityGroups, spendGuard } from "../trends/trends.job.js";
+import { logger } from "../utils/logger.js";
 import * as R from "./social.rules.js";
 import * as M from "./social.model.js";
 import * as AI from "./social.ai.js";
@@ -103,14 +104,14 @@ export async function runWeek(weekArg?: string, by = "job") {
             break;
           }
           out.errors += 1;
-          console.error(`[social runWeek] ${g.key} ${channel}:`, err?.message);
+          logger.error(`[social runWeek] ${g.key} ${channel}:`, err?.message);
         }
       }
       if (out.cap_reached) break;
     }
   } catch (err: any) {
     out.errors += 1;
-    console.error("[social runWeek]", err?.message);
+    logger.error("[social runWeek]", err?.message);
   }
   console.log(`[social runWeek] ${JSON.stringify(out)}`);
   return out;

@@ -11,6 +11,7 @@ import * as TM from "../trends/trends.model.js";
 import { cityGroups, spendGuard } from "../trends/trends.job.js";
 import { EST_SERP_INR } from "../trends/trends.sources.js";
 import type { Spend } from "../trends/trends.sources.js";
+import { logger } from "../utils/logger.js";
 import * as R from "./community.rules.js";
 import * as M from "./community.model.js";
 import * as AI from "./community.ai.js";
@@ -33,6 +34,8 @@ async function search(term: string, city: string, spend: Spend) {
   ]);
   const parsed = TR.parseSerp(json);
   await spend.record("community", TR.usdToInr(parsed.cost, spend.rate));
+  const problem = TR.taskProblem(json);
+  if (problem) throw new Error(`DataForSEO: ${problem}`);
   return parsed.results;
 }
 
@@ -74,7 +77,7 @@ export async function runDay(dayArg?: string, by = "job") {
     if (!(await M.installed())) return { ...out, skipped_all: "community tables not created (migrations/009_community_finder.sql)" };
     if (!(await M.startRun(day, by))) return { ...out, skipped_all: `The ${day} run is already running or done.` };
   } catch (err: any) {
-    console.error("[community runDay]", err?.message);
+    logger.error("[community runDay]", err?.message);
     return { ...out, errors: 1 };
   }
   try {
@@ -101,7 +104,7 @@ export async function runDay(dayArg?: string, by = "job") {
         } catch (err: any) {
           if (err instanceof TR.CapReached) throw err;
           out.errors += 1;
-          console.error(`[community runDay] ${g.key} "${term}":`, err?.message);
+          logger.error(`[community runDay] ${g.key} "${term}":`, err?.message);
         }
       }
       const top = R.pickTop(cands, await M.knownHashes(cands.map((c) => c.hash)));
@@ -121,7 +124,7 @@ export async function runDay(dayArg?: string, by = "job") {
         } catch (err: any) {
           if (err instanceof TR.CapReached) throw err;
           out.errors += 1;
-          console.error(`[community runDay] draft ${id}:`, err?.message);
+          logger.error(`[community runDay] draft ${id}:`, err?.message);
         }
       }
     }
@@ -132,7 +135,7 @@ export async function runDay(dayArg?: string, by = "job") {
       await M.finishRun(day, "cap", out).catch(() => undefined);
     } else {
       out.errors += 1;
-      console.error("[community runDay]", err?.message);
+      logger.error("[community runDay]", err?.message);
       await M.finishRun(day, "failed", { ...out, error: String(err?.message ?? err).slice(0, 300) }).catch(() => undefined);
     }
   }

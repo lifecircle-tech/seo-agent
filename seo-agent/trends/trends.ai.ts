@@ -5,12 +5,11 @@
 import { assertBudget } from "../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { recordAiUsage } from "../../ai-usage.js";
+import { callInr, replyText, shortCall } from "../services/short-call.js";
 import * as R from "./trends.rules.js";
 
 export const BRIEF_MODEL = process.env.TREND_MODEL || "claude-sonnet-5-6";
 export const SOCIAL_MODEL = process.env.TREND_SOCIAL_MODEL || "claude-haiku-5-5";
-const IN_USD = Number(process.env.TREND_CLAUDE_USD_IN) || 3;
-const OUT_USD = Number(process.env.TREND_CLAUDE_USD_OUT) || 15;
 /** Rough Rs per brief / social draft, checked against the cap before the call. */
 export const EST_BRIEF_INR = 6;
 export const EST_SOCIAL_INR = 2;
@@ -21,15 +20,9 @@ const ai = () => (client ??= new Anthropic({ apiKey: process.env.ANTHROPIC_API_K
 export async function complete(model: string, action: string, prompt: string, maxTokens: number, rate: number) {
   await assertBudget("claude");
   const startedAt = Date.now();
-  const response = await ai().messages.create({ model, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] });
+  const response = await ai().messages.create({ model, ...shortCall(model, maxTokens), messages: [{ role: "user", content: prompt }] });
   void recordAiUsage({ feature: "seo", action, response, startedAt });
-  const text = response.content
-    .filter((b) => b.type === "text")
-    .map((b) => (b as { text: string }).text)
-    .join("")
-    .trim();
-  const cheap = /haiku/i.test(model);
-  return { text, inr: R.claudeInr(response.usage as any, cheap ? IN_USD / 3 : IN_USD, cheap ? OUT_USD / 3 : OUT_USD, rate) };
+  return { text: replyText(response), inr: callInr(model, response.usage, rate) };
 }
 
 const SOURCE_LABEL: Record<R.Source, string> = {

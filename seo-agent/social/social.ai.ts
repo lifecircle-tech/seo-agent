@@ -4,7 +4,8 @@
 import { assertBudget } from "../jobs/budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { recordAiUsage } from "../../ai-usage.js";
-import { claudeInr, firstJson } from "../trends/trends.rules.js";
+import { callInr, replyText, shortCall } from "../services/short-call.js";
+import { firstJson } from "../trends/trends.rules.js";
 import { CHANNELS, Channel, cleanBody, Body } from "./social.rules.js";
 
 export const MODEL = process.env.SOCIAL_MODEL || "claude-haiku-5-5";
@@ -49,13 +50,9 @@ Rules:
 Return only JSON: {"text":"...","hashtags":["..."]${CHANNELS[p.channel].titleMax ? ',"title":"..."' : ""}}`;
   await assertBudget("claude");
   const startedAt = Date.now();
-  const response = await ai().messages.create({ model: MODEL, max_tokens: 900, messages: [{ role: "user", content: prompt }] });
+  const response = await ai().messages.create({ model: MODEL, ...shortCall(MODEL, 1500), messages: [{ role: "user", content: prompt }] });
   void recordAiUsage({ feature: "seo", action: `seo.social_${p.channel}`, response, startedAt });
-  const text = response.content
-    .filter((b) => b.type === "text")
-    .map((b) => (b as { text: string }).text)
-    .join("");
-  const raw = firstJson(text);
+  const raw = firstJson(replyText(response));
   if (!raw) throw new Error("The draft came back empty");
-  return { body: cleanBody(p.channel, raw), inr: claudeInr(response.usage as any, 1, 5, rate) };
+  return { body: cleanBody(p.channel, raw), inr: callInr(MODEL, response.usage, rate) };
 }

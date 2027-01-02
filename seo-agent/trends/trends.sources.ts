@@ -3,6 +3,7 @@
  * record their real cost; RSS fetches are free. Nothing here writes to the database.
  */
 import { dfsPost } from "../services/dataForSEO.service.js";
+import { logger } from "../utils/logger.js";
 import * as R from "./trends.rules.js";
 
 const TIMEOUT_MS = 20_000;
@@ -24,44 +25,69 @@ async function fetchText(url: string): Promise<string> {
   return res.text();
 }
 
+type Post = (endpoint: string, body: object[]) => Promise<any>;
+type Related = ReturnType<typeof R.parseTrends>;
+
 /**
- * Google Trends rising queries for up to 5 terms at the most specific location that works.
- * Falls back city → state → India when DataForSEO rejects the location or returns nothing.
+ * Google Trends rising queries for each term at the most specific location that has data:
+ * city → state → India. DataForSEO gives related queries for one keyword per call only.
+ * `cache` is shared by the cities of one run, so a state or India answer is paid for once.
+ * Throws when every call was refused, so a broken request is not mistaken for a quiet week.
  */
-export async function trendsFor(loc: R.TrendLocation, terms: string[], spend: Spend): Promise<{ scope: string; rising: Array<{ query: string; value: number; term: string }> }> {
+export async function trendsFor(
+  loc: R.TrendLocation,
+  terms: string[],
+  spend: Spend,
+  cache: Map<string, Related> = new Map(),
+  post: Post = dfsPost,
+): Promise<{ scope: string; rising: Array<{ query: string; value: number; term: string }> }> {
+  let answered = 0;
+  let refused = "";
   for (const name of loc.names) {
     const out: Array<{ query: string; value: number; term: string }> = [];
     let any = false;
-    for (let i = 0; i < terms.length; i += 5) {
-      const batch = terms.slice(i, i + 5);
-      spend.budget.ensure(EST_TRENDS_INR);
-      const json = await dfsPost("/keywords_data/google_trends/explore/live", [
-        { keywords: batch, location_name: name, type: "web", time_range: "past_30_days", item_types: ["google_trends_queries_list"] },
-      ]);
-      const parsed = R.parseTrends(json);
-      await spend.record("trends", R.usdToInr(parsed.cost, spend.rate));
-      const status = R.taskStatus(json);
-      if (status && status !== 20000) {
-        if (i === 0) break; // bad location → try the next one
-        continue;
+    for (let i = 0; i < terms.length; i++) {
+      const term = terms[i];
+      const key = `${name}|${term}`;
+      let parsed = cache.get(key);
+      if (!parsed) {
+        spend.budget.ensure(EST_TRENDS_INR);
+        const json = await post("/keywords_data/google_trends/explore/live", [
+          { keywords: [term], location_name: name, type: "web", time_range: "past_30_days", item_types: ["google_trends_queries_list"] },
+        ]);
+        parsed = R.parseTrends(json);
+        await spend.record("trends", R.usdToInr(parsed.cost, spend.rate));
+        const problem = R.taskProblem(json);
+        if (problem) {
+          refused = `${name}: ${problem}`;
+          if (i === 0) break; // probably the location → try the next one
+          continue;
+        }
+        cache.set(key, parsed);
       }
+      answered += 1;
       if (parsed.rising.length || parsed.top.length) any = true;
-      for (const r of parsed.rising) out.push({ ...r, term: batch.join(", ") });
+      for (const r of parsed.rising) out.push({ ...r, term });
     }
     if (any) return { scope: name, rising: out };
   }
+  if (!answered && refused) throw new Error(`DataForSEO refused the Google Trends request (${refused})`);
   return { scope: R.INDIA, rising: [] };
 }
 
 /** Quora / Reddit / YouTube results from the last month for one term in one city (Google search). */
-export async function communityFor(term: string, city: string, spend: Spend) {
+export async function communityFor(term: string, city: string, spend: Spend, post: Post = dfsPost) {
   spend.budget.ensure(EST_SERP_INR);
-  const json = await dfsPost("/serp/google/organic/live/advanced", [
+  const json = await post("/serp/google/organic/live/advanced", [
     { keyword: R.communityQuery(term, city), location_code: 2356, language_code: "en", depth: 10, search_param: "&tbs=qdr:m" },
   ]);
   const parsed = R.parseSerp(json);
   await spend.record("community", R.usdToInr(parsed.cost, spend.rate));
-  return parsed.results.filter((r) => R.COMMUNITY_SITES.some((s) => r.url.includes(s)));
+  const problem = R.taskProblem(json);
+  if (problem) throw new Error(`DataForSEO: ${problem}`);
+  const found = parsed.results.filter((r) => R.COMMUNITY_SITES.some((s) => r.url.includes(s)));
+  if (!found.length) logger.warn(`[trends community] nothing for "${term}" in ${city}: ${R.serpSummary(json)}`);
+  return found;
 }
 
 export async function googleNews(term: string, lang: string) {

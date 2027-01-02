@@ -119,7 +119,9 @@ export function gbpRouter(): Router {
 
   router.post("/sync-profiles", async (_req: Request, res: Response) => {
     try {
-      res.json({ success: true, data: await syncProfiles() });
+      const data = await syncProfiles();
+      if (data.error) return void res.status(502).json({ success: false, error: `Google profiles could not be read: ${data.error}`, data });
+      res.json({ success: true, data });
     } catch (err) {
       fail(res, "sync-profiles", err);
     }
