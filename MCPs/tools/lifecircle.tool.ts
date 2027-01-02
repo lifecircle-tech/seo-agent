@@ -543,7 +543,7 @@ export function registerSupportTicket(server: McpServer) {
         ticket_id: z.number().optional(),
         status: z.string(),
         reply_by: z.string().optional().describe("Date (YYYY-MM-DD) by which they get an answer: tell them this date, and no other"),
-        owner: z.string().optional().describe("Who answers: accounts, cm (Care Manager), caregiver_team, placement or support"),
+        owner: z.string().optional().describe("Who answers: accounts, cm (Care Manager), caregiver_team, rrr (Replacement team), placement or support"),
       }),
     },
     async ({

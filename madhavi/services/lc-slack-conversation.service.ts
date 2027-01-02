@@ -15,6 +15,7 @@ import {
   insertSlackReply,
   updateSlackConversationStatus,
   updateSlackRepliesRelayed,
+  updateSlackReplyRelayed,
   type SlackConversation,
   type SlackConversationStatus,
   type SlackReply,
@@ -151,6 +152,12 @@ async function saveSlackThreadReply(args: {
   });
 
   return { conversation, inserted, relay_to_user };
+}
+
+/** A thread she opened about one person (a report or a suggestion), not a caregiver search of a channel's agent. */
+async function isPersonThread(channel_id: string, thread_ts: string): Promise<boolean> {
+  const c = await getSlackConversationByThread(channel_id, thread_ts);
+  return !!c && !!getSlackChannel(c.purpose);
 }
 
 function storedReplyMessage(reply: SlackReply) {
@@ -321,6 +328,8 @@ async function getActiveEscalationChats() {
 }
 
 export {
+  isPersonThread,
+  updateSlackReplyRelayed,
   getThreadAgentKey,
   recordSlackThread,
   linkWhatsappRecipientToSlackThread,

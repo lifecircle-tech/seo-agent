@@ -640,7 +640,11 @@ export function ticketSlackLine(t: {
 // ─── 4b2. a caregiver's ticket, and the date everyone is told (plan Part D) ─────
 
 /** What hp-backend's ticket for a chat looks like (app/cg-cases). due_at is ISO with +05:30. */
-export interface CaseTicket { ticket_id: number; type_name: string; owner_queue: string | null; owner_name?: string | null; due_at: string | null }
+export interface CaseTicket { ticket_id: number; type_name: string; owner_queue: string | null; owner_name?: string | null; due_at: string | null;
+  /** 1 = emergency, 2 = high priority */
+  urgent?: number | null;
+  /** RRR team only: which of their Slack channels */
+  slack_group?: "a" | "b" | null }
 
 /**
  * A caregiver's hand-off becomes a ticket on 1:1 chats; hp-backend decides which matters need one. Not when the
@@ -656,7 +660,13 @@ export function shouldOpenCaregiverTicket(x: {
 const OWNER_WORDS: Record<string, Record<string, string>> = {
   accounts: { en: "Our Accounts team", hi: "हमारी अकाउंट्स टीम", hinglish: "Hamari Accounts team", te: "మా అకౌంట్స్ టీమ్" },
   cm: { en: "Your Care Manager", hi: "आपके केयर मैनेजर", hinglish: "Aapke Care Manager", te: "మీ కేర్ మేనేజర్" },
+  rrr: { en: "Our Replacement team", hi: "हमारी रिप्लेसमेंट टीम", hinglish: "Hamari Replacement team", te: "మా రీప్లేస్‌మెంట్ టీమ్" },
   team: { en: "Our team", hi: "हमारी टीम", hinglish: "Hamari team", te: "మా బృందం" },
+};
+/** Said before the date when the matter is high priority. */
+const HIGH_WORDS: Record<string, string> = {
+  en: "I have marked this as high priority.", hi: "मैंने इसे हाई प्रायोरिटी में रखा है।",
+  hinglish: "Maine ise high priority mein rakha hai.", te: "దీన్ని హై ప్రయారిటీగా గుర్తించాను.",
 };
 const DUE_WORDS: Record<string, (who: string, day: string) => string> = {
   en: (who, day) => `${who} will reply by ${day}.`,
@@ -675,9 +685,19 @@ export function dueLine(language: string | undefined, t: CaseTicket | null, urge
   const lang = DUE_WORDS[String(language || "en")] ? String(language || "en") : "en";
   const day = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", weekday: lang === "en" ? "short" : undefined, day: "numeric", month: "short" })
     .format(due).replace(",", "");
-  const who = OWNER_WORDS[t.owner_queue === "accounts" || t.owner_queue === "cm" ? t.owner_queue : "team"][lang];
-  return DUE_WORDS[lang](who, day);
+  const who = OWNER_WORDS[["accounts", "cm", "rrr"].includes(String(t.owner_queue)) ? String(t.owner_queue) : "team"][lang];
+  return [Number(t.urgent) === 2 ? HIGH_WORDS[lang] : null, DUE_WORDS[lang](who, day)].filter(Boolean).join(" ");
 }
+
+export type Priority = "urgent" | "high" | "normal";
+/** Urgent: emergency. High: read as serious, or still waiting after we answered. Else normal. Shown on every hand-off. */
+export const priorityOf = (x: { urgent: boolean; severity?: string; waiting?: boolean }): Priority =>
+  x.urgent ? "urgent" : x.severity === "high" || x.waiting ? "high" : "normal";
+export const PRIORITY_LINE: Record<Priority, string> = {
+  urgent: ":red_circle: *Priority: URGENT.* Act now, within 30 minutes.",
+  high: ":large_orange_circle: *Priority: HIGH.* Do this before normal ones.",
+  normal: ":white_circle: *Priority: Normal.*",
+};
 
 /** The hand-off's Slack line about a caregiver's ticket. */
 export function caseSlackLine(t: { result?: { ticket?: CaseTicket; existing?: boolean; skipped?: string } | null; dryRun?: boolean; switchedOff?: boolean }): string | null {

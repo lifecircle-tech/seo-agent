@@ -3,9 +3,10 @@
 // Everything fails soft: with hp-backend off or not configured she works as before.
 import { logger } from "../utils/logger";
 import { hp } from "./triage.backends";
-import { postSlackThreadReply } from "../../MCPs/services/slack.service";
+import { postSlackThreadReply, postToSlackChannel } from "../../MCPs/services/slack.service";
+import { rrrChannelId, rrrChannelsSet } from "../config/slack-channels";
 import type { CaseReport } from "./daily-report.rules";
-import { newsText, type CaseDraft, type CaseNews, type OpenCase } from "./cases.rules";
+import { newsText, rrrText, type CaseDraft, type CaseNews, type OpenCase, type RrrTicket } from "./cases.rules";
 
 /** Is this message the answer to our update (YES / NO)? true = handled, nobody else answers it. */
 export async function caseReply(x: { hp_unique_id?: number | null; user_id?: number | null; channel: "wa_business" | "app_chat"; text: string | null }): Promise<boolean> {
@@ -23,9 +24,45 @@ export async function linkCaseThread(ticket_id: number, channel: string | undefi
   if (channel && ts) await hp("/internal/cg-cases/slack-thread", "POST", { ticket_id, channel, ts });
 }
 
-export async function slackAnswer(x: { channel: string; ts: string; text: string; by: string }): Promise<{ ticket_id: number | null; draft?: CaseDraft | null; problem?: string } | null> {
+export async function slackAnswer(x: { channel: string; ts: string; text: string; by: string }): Promise<{ ticket_id: number | null; draft?: CaseDraft | null; problem?: string; blocked?: boolean } | null> {
   const r = await hp("/internal/cg-cases/slack-answer", "POST", x, 45000); // the message is written by AI
   return r.ok ? r.data : null;
+}
+
+/** What she told the person about this ticket, for its owner. high: they are still waiting. */
+export async function caseSaid(ticket_id: number, text: string | null, high = false): Promise<void> {
+  await hp("/internal/cg-cases/said", "POST", { ticket_id, text: text ?? "", high });
+}
+
+/**
+ * An @mention in a thread she opened, when the thread belongs to a ticket: sent at once (an @mention is the order to
+ * send), so the ticket knows it and they are asked whether it is solved.
+ * → the line for the thread, or null: no ticket, or sending is off. Then she passes it on herself, as before.
+ */
+export async function answerTicketNow(x: { channel: string; ts: string; text: string; by: string }): Promise<string | null> {
+  const a = await slackAnswer(x);
+  if (!a?.ticket_id) return null;
+  if (!a.draft) return a.blocked ? `${a.problem ?? "This cannot be sent."} Nothing was sent.` : null;
+  if (!a.draft.sending_on) return null;
+  const r = await hp(`/internal/cg-cases/drafts/${a.draft.id}/send`, "POST", { by: x.by }, 45000);
+  // Any answer but "switched off" means it may have gone out: never a second message.
+  if (!r.ok) return r.status === 409 ? null : "It is not sure that this was sent. Please check the ticket.";
+  return r.data?.text ?? "Sent.";
+}
+
+/** Replacement tickets nobody posted yet (raised in the app, by her caregiver agent, or passed on): one thread each in the RRR channel. */
+export async function postRrrTickets(): Promise<number> {
+  if (!rrrChannelsSet()) return 0;
+  const r = await hp("/internal/cg-cases/rrr-new", "GET");
+  const tickets: RrrTicket[] = r.ok && Array.isArray(r.data?.tickets) ? r.data.tickets : [];
+  let posted = 0;
+  for (const t of tickets) {
+    const out = await postToSlackChannel("triage", rrrText(t), "posted", rrrChannelId(t.slack_group));
+    if (out.status !== "ok" || !out.thread_ts) { logger.error(`[cases] RRR post for ticket ${t.ticket_id} failed`); continue; }
+    await linkCaseThread(t.ticket_id, out.channel_id, out.thread_ts);
+    posted += 1;
+  }
+  return posted;
 }
 
 /** → the line for the thread */

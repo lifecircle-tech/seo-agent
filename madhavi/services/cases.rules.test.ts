@@ -1,7 +1,7 @@
 // npx tsx --test madhavi/services/cases.rules.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { casesPrompt, draftBlocks, isThreadAnswer, isVaguePromise, newsText, plainSlack, type OpenCase } from "./cases.rules";
+import { casesPrompt, draftBlocks, isThreadAnswer, isVaguePromise, newsText, plainSlack, rrrText, type OpenCase } from "./cases.rules";
 
 const c: OpenCase = { ticket_id: 10, about: "monthly payment", title: "November payment", status: "Open", owner: "Accounts", reply_by: "2027-01-02T11:00:00+05:30", late: false, asked_if_solved: false, result_told: null };
 
@@ -39,4 +39,11 @@ test("news in the thread", () => {
   assert.match(newsText(n), />Hello\n>Paid\n_Ticket #10_/);
   assert.match(newsText({ ...n, event: "call_needed", detail: "Please call them: they replied STOP." }), /telephone.*STOP/);
   assert.match(newsText({ ...n, event: "other", detail: "x" }), /^x/);
+});
+
+test("RRR post: priority, what she told them, harmless markup", () => {
+  const t = { ticket_id: 7, about: "replacement needed", title: "Wants to leave the duty", message: "please change <!channel>", name: "Sunita", who: "caregiver" as const, reply_by: "2027-01-04T11:00:00+05:30", said: "Our Replacement team will reply by Mon 4 Jan.", priority: "high" as const, slack_group: "a" as const };
+  const s = rrrText(t);
+  assert.match(s, /Ticket #7[\s\S]*Priority: HIGH[\s\S]*&lt;!channel&gt;[\s\S]*Madhavi told them:\* Our Replacement team[\s\S]*Reply by:\* Mon,? 4 Jan/);
+  assert.match(rrrText({ ...t, said: null, reply_by: null }), /told them:\* nothing yet/);
 });

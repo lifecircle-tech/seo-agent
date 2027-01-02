@@ -572,3 +572,13 @@ test("the team's line about a caregiver's ticket", () => {
   assert.match(caseSlackLine({ result: null })!, /by hand/);
   assert.equal(caseSlackLine({ result: { skipped: "leave dates not given yet" } }), null);
 });
+
+test("priority: what she says and what staff see", async () => {
+  const { dueLine: due, priorityOf } = await import("./triage.rules");
+  const t = { ticket_id: 5, type_name: "replacement needed", owner_queue: "rrr", due_at: "2027-01-04T11:00:00+05:30" };
+  assert.equal(due("en", { ...t, urgent: 0 }), "Our Replacement team will reply by Mon 4 Jan.");
+  assert.equal(due("en", { ...t, urgent: 2 }), "I have marked this as high priority. Our Replacement team will reply by Mon 4 Jan.");
+  assert.equal(due("en", { ...t, urgent: 1 }, true), null);
+  for (const l of ["hi", "hinglish", "te"]) assert.notEqual(due(l, { ...t, urgent: 2 }), due(l, { ...t, urgent: 0 }));
+  assert.deepEqual([priorityOf({ urgent: true, severity: "high" }), priorityOf({ urgent: false, severity: "high" }), priorityOf({ urgent: false, waiting: true }), priorityOf({ urgent: false, severity: "low" })], ["urgent", "high", "high", "normal"]);
+});
