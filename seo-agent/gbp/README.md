@@ -5,7 +5,7 @@ What it does, per Life Circle profile:
 | Job | When (IST) | What |
 |---|---|---|
 | `syncProfiles` | daily 06:30 | Lists every profile the Google login sees into `n_gbp_location`. Health flags: keyword-stuffed name, Google-suggested edits, not verified, phone differs from the website number, no website. A stuffed name gets a proposed clean name in the approvals queue (`gbp_profile_fix`). |
-| `syncInsights` | daily 07:00 | Last 5 days of calls, website clicks, directions, chats and impressions per profile into `n_gbp_daily`, each kept separate. |
+| `syncInsights` | daily 07:00 and the page's Sync button | Last 30 days of calls, website clicks, directions, chats and impressions per profile into `n_gbp_daily`, each kept separate. |
 | `syncReviews` | hourly 08:15–21:15 | Reviews into `n_gbp_review`. Reply drafts for unanswered reviews from the last 30 days (`gbp_review_reply`). For a 1–2★ review from the last 7 days, a Slack DM and a mail go to the owners of Pending Actions queue `gbp_low_review`; its reply can't be approved until the CM saves "What was done" on the Google profiles screen. |
 | `draftWeeklyPosts` | Monday 08:00 | 2 post drafts per mapped, active profile from the topic calendar (`gbp_post`). |
 | `runReviewAsks` | daily 11:00 | Review requests on day 15 of a placement and 2–10 days after a termination, plus one reminder 3 days later if the link wasn't opened. |

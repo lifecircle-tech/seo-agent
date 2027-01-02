@@ -16,7 +16,7 @@ import { Router, Request, Response } from "express";
 import { AuthRequest, requireAuth } from "../../middleware/auth.middleware.js";
 import * as R from "./gbp.rules.js";
 import * as model from "./gbp.model.js";
-import { syncProfiles } from "./gbp.jobs.js";
+import { syncInsights, syncProfiles } from "./gbp.jobs.js";
 
 const fail = (res: Response, where: string, err: any) => {
   console.error(`[gbp ${where}]`, err?.message);
@@ -121,7 +121,11 @@ export function gbpRouter(): Router {
     try {
       const data = await syncProfiles();
       if (data.error) return void res.status(502).json({ success: false, error: `Google profiles could not be read: ${data.error}`, data });
-      res.json({ success: true, data });
+      const insights = await syncInsights();
+      if (insights.error && !insights.profiles) {
+        return void res.status(502).json({ success: false, error: `Profiles synced, but calls and clicks could not be read: ${insights.error}`, data });
+      }
+      res.json({ success: true, data: { ...data, errors: data.errors + insights.errors, insights } });
     } catch (err) {
       fail(res, "sync-profiles", err);
     }

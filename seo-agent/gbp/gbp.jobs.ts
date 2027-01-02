@@ -4,7 +4,8 @@
  *
  *   syncProfiles     daily   every profile the Google login sees → n_gbp_location; health flags;
  *                            a proposed clean name for a stuffed one (queue item gbp_profile_fix)
- *   syncInsights     daily   last 5 days of Performance metrics per profile → n_gbp_daily
+ *   syncInsights     daily   last 30 days of Performance metrics per profile → n_gbp_daily
+ *                            (also on the page's Sync button); 30 so the 28-day totals are whole after one run
  *   syncReviews      hourly  reviews → n_gbp_review; reply drafts (last 30 days) → queue;
  *                            1-2 star (last 7 days) → Slack DM + mail to the gbp_low_review owners
  *   draftWeeklyPosts Monday  2 post drafts per mapped active profile → queue
@@ -105,26 +106,28 @@ export async function syncProfiles() {
 
 // ── Insights ─────────────────────────────────────────────────────────
 
-export async function syncInsights(days = 5) {
-  const out = { profiles: 0, rows: 0, errors: 0 };
+export async function syncInsights(days = 30, fetchDaily = google.fetchDailyMetrics) {
+  const out: { profiles: number; rows: number; errors: number; error?: string } = { profiles: 0, rows: 0, errors: 0 };
   const now = R.istNow();
   const to = R.addDays(R.istDay(), -1);
   const from = R.addDays(to, -(days - 1));
   try {
     for (const l of await model.listLocations()) {
       try {
-        const resp = await google.fetchDailyMetrics(l.location_name, Object.keys(R.DAILY_METRICS), from, to);
+        const resp = await fetchDaily(l.location_name, Object.keys(R.DAILY_METRICS), from, to);
         const rows = R.splitDaily(resp);
         await model.upsertDaily(l.location_name, rows, now);
         out.profiles += 1;
         out.rows += rows.length;
       } catch (err: any) {
         out.errors += 1;
+        out.error ??= String(err?.message ?? err).slice(0, 300);
         logger.error(`[gbp syncInsights] ${l.location_name}:`, err?.message);
       }
     }
   } catch (err: any) {
     out.errors += 1;
+    out.error ??= String(err?.message ?? err).slice(0, 300);
     logger.error("[gbp syncInsights]", err?.message);
   }
   log("syncInsights", out);
